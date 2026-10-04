@@ -146,7 +146,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
             className="player-video"
             src={getDirectStreamUrl()}
             playsInline
-            preload="metadata"
+            preload="auto"
             style={{ width: '100%', height: '100%', objectFit: 'contain' }}
           />
           <PlayerControls

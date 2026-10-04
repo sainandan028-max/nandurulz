@@ -64,16 +64,14 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
     const onEnded = () => { setIsPlaying(false); setShowControls(true); };
     const onSeeking = () => setIsSeeking(true);
     const onSeeked = () => {
-      // After seek completes, try to resume playback if it was playing
-      // Use a small delay to let the buffer catch up
+      // Minimal delay — just check if buffer is ready
       setTimeout(() => {
-        if (video && !video.paused && video.readyState < 3) {
-          // Video is supposed to be playing but buffer isn't ready yet
-          // The timeupdate handler will clear isSeeking when data arrives
-        } else {
+        if (video && !video.paused && video.readyState >= 3) {
           setIsSeeking(false);
+          video.play().catch(() => {});
         }
-      }, 300);
+        // Otherwise timeupdate/canplay will clear isSeeking
+      }, 50);
     };
     // Recovery from stall: when the browser stalls during a seek, 
     // wait for new data then force resume
@@ -238,13 +236,37 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
     else video.pause();
   };
 
+  // Helper: check if a time is already in the browser's downloaded buffer
+  const isTimeBuffered = (time: number): boolean => {
+    const video = videoRef.current;
+    if (!video) return false;
+    for (let i = 0; i < video.buffered.length; i++) {
+      if (time >= video.buffered.start(i) && time <= video.buffered.end(i)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Use fastSeek when available (faster but slightly less precise)
+  const performSeek = (video: HTMLVideoElement, time: number) => {
+    if ('fastSeek' in video && typeof video.fastSeek === 'function') {
+      video.fastSeek(time);
+    } else {
+      video.currentTime = time;
+    }
+  };
+
   const seek = (time: number) => {
     const video = videoRef.current;
     if (!video) return;
-    setIsSeeking(true);
+    const clampedTime = Math.max(0, Math.min(video.duration || 0, time));
     const wasPlaying = !video.paused;
-    video.currentTime = time;
-    // For MKV streams, force resume after buffer loads
+    // Only show spinner if target is NOT already buffered
+    if (!isTimeBuffered(clampedTime)) {
+      setIsSeeking(true);
+    }
+    performSeek(video, clampedTime);
     if (wasPlaying) {
       const resume = () => {
         video.play().catch(() => {});
@@ -257,10 +279,12 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
   const seekRelative = (delta: number) => {
     const video = videoRef.current;
     if (!video) return;
-    setIsSeeking(true);
+    const targetTime = Math.max(0, Math.min(video.duration, video.currentTime + delta));
     const wasPlaying = !video.paused;
-    video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + delta));
-    // For MKV streams, force resume after buffer loads
+    if (!isTimeBuffered(targetTime)) {
+      setIsSeeking(true);
+    }
+    performSeek(video, targetTime);
     if (wasPlaying) {
       const resume = () => {
         video.play().catch(() => {});
