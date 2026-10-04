@@ -1026,6 +1026,15 @@ select:focus-visible {
   transform: translate(-50%, -50%) scale(1.1);
 }
 
+.player-center-seeking {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 20;
+  pointer-events: none;
+}
+
 /* Drive player notice */
 .drive-player-notice {
   position: absolute;

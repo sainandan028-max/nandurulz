@@ -11,6 +11,7 @@ interface PlayerControlsProps {
 
 const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title }) => {
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isSeeking, setIsSeeking] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
@@ -50,13 +51,49 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
 
     const onPlay = () => setIsPlaying(true);
     const onPause = () => { setIsPlaying(false); setShowControls(true); };
-    const onTimeUpdate = () => setCurrentTime(video.currentTime);
+    const onTimeUpdate = () => {
+      setCurrentTime(video.currentTime);
+      // If we were seeking and time is updating, seek completed successfully
+      setIsSeeking(false);
+    };
     const onDurationChange = () => setDuration(video.duration);
     const onVolumeChange = () => {
       setVolume(video.volume);
       setIsMuted(video.muted);
     };
     const onEnded = () => { setIsPlaying(false); setShowControls(true); };
+    const onSeeking = () => setIsSeeking(true);
+    const onSeeked = () => {
+      // After seek completes, try to resume playback if it was playing
+      // Use a small delay to let the buffer catch up
+      setTimeout(() => {
+        if (video && !video.paused && video.readyState < 3) {
+          // Video is supposed to be playing but buffer isn't ready yet
+          // The timeupdate handler will clear isSeeking when data arrives
+        } else {
+          setIsSeeking(false);
+        }
+      }, 300);
+    };
+    // Recovery from stall: when the browser stalls during a seek, 
+    // wait for new data then force resume
+    const onStalled = () => {
+      if (!video.paused) {
+        const stallRecovery = () => {
+          if (!video.paused && video.readyState >= 3) {
+            video.play().catch(() => {});
+          }
+          video.removeEventListener('canplay', stallRecovery);
+        };
+        video.addEventListener('canplay', stallRecovery);
+      }
+    };
+    const onWaiting = () => {
+      setIsSeeking(true);
+    };
+    const onCanPlay = () => {
+      setIsSeeking(false);
+    };
 
     video.addEventListener('play', onPlay);
     video.addEventListener('pause', onPause);
@@ -64,6 +101,11 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
     video.addEventListener('durationchange', onDurationChange);
     video.addEventListener('volumechange', onVolumeChange);
     video.addEventListener('ended', onEnded);
+    video.addEventListener('seeking', onSeeking);
+    video.addEventListener('seeked', onSeeked);
+    video.addEventListener('stalled', onStalled);
+    video.addEventListener('waiting', onWaiting);
+    video.addEventListener('canplay', onCanPlay);
 
     return () => {
       video.removeEventListener('play', onPlay);
@@ -72,6 +114,11 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
       video.removeEventListener('durationchange', onDurationChange);
       video.removeEventListener('volumechange', onVolumeChange);
       video.removeEventListener('ended', onEnded);
+      video.removeEventListener('seeking', onSeeking);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('stalled', onStalled);
+      video.removeEventListener('waiting', onWaiting);
+      video.removeEventListener('canplay', onCanPlay);
     };
   }, [videoRef]);
 
@@ -194,13 +241,33 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
   const seek = (time: number) => {
     const video = videoRef.current;
     if (!video) return;
+    setIsSeeking(true);
+    const wasPlaying = !video.paused;
     video.currentTime = time;
+    // For MKV streams, force resume after buffer loads
+    if (wasPlaying) {
+      const resume = () => {
+        video.play().catch(() => {});
+        video.removeEventListener('canplay', resume);
+      };
+      video.addEventListener('canplay', resume);
+    }
   };
 
   const seekRelative = (delta: number) => {
     const video = videoRef.current;
     if (!video) return;
+    setIsSeeking(true);
+    const wasPlaying = !video.paused;
     video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + delta));
+    // For MKV streams, force resume after buffer loads
+    if (wasPlaying) {
+      const resume = () => {
+        video.play().catch(() => {});
+        video.removeEventListener('canplay', resume);
+      };
+      video.addEventListener('canplay', resume);
+    }
   };
 
   const toggleMute = () => {
@@ -242,7 +309,15 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
   const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const bar = e.currentTarget;
     const rect = bar.getBoundingClientRect();
-    const percent = (e.clientX - rect.left) / rect.width;
+    const percent = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    seek(percent * duration);
+  };
+
+  const handleProgressTouch = (e: React.TouchEvent<HTMLDivElement>) => {
+    const bar = e.currentTarget;
+    const rect = bar.getBoundingClientRect();
+    const touch = e.touches[0];
+    const percent = Math.max(0, Math.min(1, (touch.clientX - rect.left) / rect.width));
     seek(percent * duration);
   };
 
@@ -272,8 +347,12 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
         <div className="player-title">{title}</div>
       </div>
 
-      {/* Center play button */}
-      {!isPlaying && (
+      {/* Center play button or seeking spinner */}
+      {isSeeking ? (
+        <div className="player-center-seeking">
+          <div className="loading-spinner large" />
+        </div>
+      ) : !isPlaying ? (
         <button
           className="player-center-play"
           onClick={togglePlay}
@@ -281,7 +360,7 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
         >
           ▶
         </button>
-      )}
+      ) : null}
 
       {/* Bottom controls */}
       <div className="player-bottom-bar">
@@ -289,6 +368,7 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
         <div
           className="player-progress-bar"
           onClick={handleProgressClick}
+          onTouchMove={handleProgressTouch}
           role="slider"
           aria-label="Video progress"
           aria-valuemin={0}
