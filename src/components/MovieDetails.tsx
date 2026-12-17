@@ -1,8 +1,7 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import type { Movie } from '../types/movie';
 import { getProgress, formatTime, clearProgress } from '../services/playback';
 import { saveMetadataOverride } from '../services/metadata';
-import appConfig from '../config/appConfig';
 
 interface MovieDetailsProps {
   movie: Movie;
@@ -11,15 +10,15 @@ interface MovieDetailsProps {
 }
 
 const MovieDetails: React.FC<MovieDetailsProps> = ({ movie, onPlay, onBack }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [movie.posterUrl]);
+
   const progress = getProgress(movie.driveFileId);
   const hasProgress = progress && !progress.completed && progress.currentTime > 10;
-
-  const handleImageError = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    const img = e.currentTarget;
-    img.style.display = 'none';
-    const fallback = img.parentElement?.querySelector('.detail-poster-fallback') as HTMLElement;
-    if (fallback) fallback.style.display = 'flex';
-  };
+  const showPoster = Boolean(movie.posterUrl) && !imgFailed;
 
   return (
     <div className="movie-details">
@@ -34,21 +33,20 @@ const MovieDetails: React.FC<MovieDetailsProps> = ({ movie, onPlay, onBack }) =>
 
       <div className="details-content">
         <div className="details-poster-container">
-          {movie.posterUrl ? (
+          {showPoster ? (
             <img
               src={movie.posterUrl}
               alt={movie.title}
+              referrerPolicy="no-referrer"
               className="details-poster"
-              onError={handleImageError}
+              onError={() => setImgFailed(true)}
             />
-          ) : null}
-          <div
-            className="detail-poster-fallback"
-            style={{ display: movie.posterUrl ? 'none' : 'flex' }}
-          >
-            <div className="poster-fallback-icon">🎬</div>
-            <div className="poster-fallback-title">{movie.title}</div>
-          </div>
+          ) : (
+            <div className="detail-poster-fallback">
+              <div className="poster-fallback-icon">🎬</div>
+              <div className="poster-fallback-title">{movie.title}</div>
+            </div>
+          )}
         </div>
 
         <div className="details-info">

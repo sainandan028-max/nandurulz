@@ -3,6 +3,7 @@ import { HashRouter, Routes, Route } from 'react-router-dom';
 import Home from './pages/Home';
 import MoviePage from './pages/Movie';
 import AdminHelper from './pages/AdminHelper';
+import UploadPage from './pages/Upload';
 import { AuthProvider } from './contexts/AuthContext';
 
 const App: React.FC = () => {
@@ -12,6 +13,7 @@ const App: React.FC = () => {
         <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/movie/:movieId" element={<MoviePage />} />
+          <Route path="/upload" element={<UploadPage />} />
           <Route path="/admin-helper" element={<AdminHelper />} />
         </Routes>
       </HashRouter>

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import type { Movie } from '../types/movie';
 import { getProgress, formatTime } from '../services/playback';
 
@@ -9,6 +9,12 @@ interface MovieCardProps {
 }
 
 const MovieCard: React.FC<MovieCardProps> = ({ movie, onClick, index }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [movie.posterUrl]);
+
   const progress = getProgress(movie.driveFileId);
   const hasProgress = progress && !progress.completed && progress.currentTime > 10;
   const progressPercent =
@@ -16,12 +22,7 @@ const MovieCard: React.FC<MovieCardProps> = ({ movie, onClick, index }) => {
       ? (progress.currentTime / progress.duration) * 100
       : 0;
 
-  const handleImageError = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    const img = e.currentTarget;
-    img.style.display = 'none';
-    const fallback = img.parentElement?.querySelector('.poster-fallback') as HTMLElement;
-    if (fallback) fallback.style.display = 'flex';
-  };
+  const showPoster = Boolean(movie.posterUrl) && !imgFailed;
 
   return (
     <div
@@ -40,22 +41,21 @@ const MovieCard: React.FC<MovieCardProps> = ({ movie, onClick, index }) => {
       style={{ animationDelay: `${index * 50}ms` }}
     >
       <div className="movie-card-poster">
-        {movie.posterUrl ? (
+        {showPoster ? (
           <img
             src={movie.posterUrl}
             alt={movie.title}
             loading="lazy"
+            referrerPolicy="no-referrer"
             className="poster-image"
-            onError={handleImageError}
+            onError={() => setImgFailed(true)}
           />
-        ) : null}
-        <div
-          className="poster-fallback"
-          style={{ display: movie.posterUrl ? 'none' : 'flex' }}
-        >
-          <div className="poster-fallback-icon">🎬</div>
-          <div className="poster-fallback-title">{movie.title}</div>
-        </div>
+        ) : (
+          <div className="poster-fallback">
+            <div className="poster-fallback-icon">🎬</div>
+            <div className="poster-fallback-title">{movie.title}</div>
+          </div>
+        )}
 
         {/* Progress bar */}
         {hasProgress && (

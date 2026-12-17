@@ -35,6 +35,7 @@ export interface AppConfig {
   googleApiKey: string;
   googleClientId?: string;
   tmdbApiKey?: string;
+  uploadBridgeUrl?: string;
   siteName: string;
   catalogMode: CatalogMode;
 }

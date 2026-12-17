@@ -72,10 +72,14 @@ function cleanFilenameAsTitle(filename: string): string {
 }
 
 import appConfig from '../config/appConfig';
-import { saveMetadataOverride } from './metadata';
 
 // Bump this version whenever TMDB search logic changes to auto-clear old wrong posters
 const TMDB_POSTER_VERSION = 2;
+const POSTER_FETCH_TIMEOUT_MS = 6000;
+const POSTER_CONCURRENCY = 4;
+
+// Track in-flight poster fetch so concurrent loadMovies calls don't duplicate work
+let activePosterFetchPromise: Promise<void> | null = null;
 
 // Auto-clear stale TMDB posters when our search logic improves
 function autoMigrateTmdbPosters() {
@@ -100,80 +104,133 @@ function autoMigrateTmdbPosters() {
 // Run migration on load
 autoMigrateTmdbPosters();
 
-async function fetchTmdbPoster(title: string): Promise<string | null> {
-  if (!appConfig.tmdbApiKey) return null;
-  
+async function fetchJsonWithTimeout(url: string, timeoutMs = POSTER_FETCH_TIMEOUT_MS): Promise<any | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    // Extract year if present (e.g. "Champion (2025) Telugu" -> year = 2025)
-    const yearMatch = title.match(/\((\d{4})\)/);
-    const year = yearMatch ? yearMatch[1] : null;
-    
-    // Clean title for TMDB search
-    // 1. Remove anything in parentheses or brackets
-    let cleanQuery = title.replace(/\(.*?\)/g, '').replace(/\[.*?\]/g, '');
-    // 2. Remove language tags
-    cleanQuery = cleanQuery.replace(/\b(telugu|tamil|hindi|malayalam|kannada|english|bengali|marathi|gujarati|punjabi)\b/gi, '');
-    // 3. Remove splitters and trim
-    cleanQuery = cleanQuery.split('-')[0].trim();
-    // 4. Remove extra spaces
-    cleanQuery = cleanQuery.replace(/\s+/g, ' ');
-    
-    let url = `https://api.themoviedb.org/3/search/movie?api_key=${appConfig.tmdbApiKey}&query=${encodeURIComponent(cleanQuery)}&page=1`;
-    // Add year for more accurate results
-    if (year) {
-      url += `&year=${year}`;
-    }
-    
-    console.log(`[TMDB] Searching: query="${cleanQuery}" year=${year || 'any'}`);
-    let response = await fetch(url);
-    let data = await response.json();
-    
-    // If no results with year filter, try without year
-    if ((!data.results || data.results.length === 0) && year) {
-      console.log(`[TMDB] No results with year=${year}, retrying without year...`);
-      url = `https://api.themoviedb.org/3/search/movie?api_key=${appConfig.tmdbApiKey}&query=${encodeURIComponent(cleanQuery)}&page=1`;
-      response = await fetch(url);
-      data = await response.json();
-    }
-    
-    if (data.results && data.results.length > 0) {
-      const posterPath = data.results[0].poster_path;
-      if (posterPath) {
-        return `https://image.tmdb.org/t/p/w600_and_h900_bestv2${posterPath}`;
-      }
-    }
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) return null;
+    return await response.json();
   } catch {
-    // Ignore errors
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseSearchTitleAndYear(title: string): { cleanQuery: string; year: string | null } {
+  // Extract year from "(2025)" or standalone 4-digit year like "Movie 2025 Telugu"
+  const parenYearMatch = title.match(/\((\d{4})\)/);
+  const trailingYearMatch = title.match(/\b(19\d{2}|20\d{2})\b/);
+  const year = parenYearMatch ? parenYearMatch[1] : trailingYearMatch ? trailingYearMatch[1] : null;
+
+  // 1. Remove anything in parentheses or brackets
+  let cleanQuery = title.replace(/\(.*?\)/g, '').replace(/\[.*?\]/g, '');
+  // 2. Remove standalone 4-digit year if there is other title text around it
+  if (year) {
+    const withoutYear = cleanQuery.replace(new RegExp(`\\b${year}\\b`, 'g'), '').trim();
+    if (withoutYear.length > 0) {
+      cleanQuery = withoutYear;
+    }
+  }
+  // 3. Remove language & common release tags
+  cleanQuery = cleanQuery.replace(
+    /\b(telugu|tamil|hindi|malayalam|kannada|english|bengali|marathi|gujarati|punjabi|dubbed|uncut|extended|remastered)\b/gi,
+    ''
+  );
+  // 4. Remove splitters and trim
+  cleanQuery = cleanQuery.split('-')[0].trim();
+  // 5. Remove extra spaces
+  cleanQuery = cleanQuery.replace(/\s+/g, ' ').trim();
+
+  return { cleanQuery: cleanQuery || title.trim(), year };
+}
+
+async function searchTmdbEndpoint(baseUrl: string, cleanQuery: string, year: string | null): Promise<string | null> {
+  if (!appConfig.tmdbApiKey) return null;
+
+  const baseParams = `api_key=${appConfig.tmdbApiKey}&query=${encodeURIComponent(cleanQuery)}&page=1`;
+  let data = await fetchJsonWithTimeout(`${baseUrl}/3/search/movie?${baseParams}${year ? `&year=${year}` : ''}`);
+
+  // If no results with year filter (or request failed), retry without year if we got an empty results array
+  if (data && (!data.results || data.results.length === 0) && year) {
+    data = await fetchJsonWithTimeout(`${baseUrl}/3/search/movie?${baseParams}`);
+  }
+
+  if (data?.results && data.results.length > 0) {
+    const withPoster = data.results.find((r: any) => r.poster_path);
+    if (withPoster?.poster_path) {
+      return `https://image.tmdb.org/t/p/w600_and_h900_bestv2${withPoster.poster_path}`;
+    }
+  }
+
+  return null;
+}
+
+async function fetchItunesPoster(cleanQuery: string): Promise<string | null> {
+  const data = await fetchJsonWithTimeout(
+    `https://itunes.apple.com/search?term=${encodeURIComponent(cleanQuery)}&media=movie&limit=5`
+  );
+  const artwork = data?.results?.find((r: any) => r.artworkUrl100)?.artworkUrl100;
+  if (typeof artwork === 'string' && artwork.length > 0) {
+    return artwork.replace('100x100bb', '600x900bb');
   }
   return null;
+}
+
+async function fetchTmdbPoster(title: string): Promise<string | null> {
+  const { cleanQuery, year } = parseSearchTitleAndYear(title);
+  if (!cleanQuery) return null;
+
+  // Try api.tmdb.org first (CloudFront — works reliably even when api.themoviedb.org is ISP-blocked)
+  if (appConfig.tmdbApiKey) {
+    const tmdbMirrorPoster = await searchTmdbEndpoint('https://api.tmdb.org', cleanQuery, year);
+    if (tmdbMirrorPoster) return tmdbMirrorPoster;
+
+    const tmdbPrimaryPoster = await searchTmdbEndpoint('https://api.themoviedb.org', cleanQuery, year);
+    if (tmdbPrimaryPoster) return tmdbPrimaryPoster;
+  }
+
+  // Fallback to iTunes Search API if TMDB returned nothing or was blocked on this network
+  return await fetchItunesPoster(cleanQuery);
+}
+
+function applyOverridesToMovies(movies: Movie[]): Movie[] {
+  return movies.map((m) => {
+    const override = getMetadataOverride(m.id);
+    if (!override) return m;
+    return {
+      ...m,
+      title: override.title || m.title,
+      posterUrl: override.posterUrl || m.posterUrl || m.thumbnailLink || '',
+      description: override.description ?? m.description,
+      year: override.year ?? m.year,
+      category: override.category || m.category,
+    };
+  });
 }
 
 export async function loadMovies(forceRefresh = false): Promise<Movie[]> {
   if (!forceRefresh) {
     const cached = getCachedCatalog();
     if (cached) {
-      // Even with cached data, check if any movies need TMDB posters
-      if (appConfig.tmdbApiKey) {
-        const needsPosters = cached.some(m => {
-          const override = getMetadataOverride(m.id);
-          return !override?.posterUrl;
-        });
-        if (needsPosters) {
-          fetchMissingPosters(cached);
-        }
+      const hydrated = applyOverridesToMovies(cached);
+      const needsPosters = hydrated.some(m => {
+        const override = getMetadataOverride(m.id);
+        return !override?.posterUrl;
+      });
+      if (needsPosters) {
+        fetchMissingPosters(hydrated);
       }
-      return cached;
+      return hydrated;
     }
   }
 
   // Always use Drive API to list files directly
   const driveFiles = await listDriveFolderVideos();
-  
+
   const movies = driveFiles.map((file, index): Movie => {
-    // Default title is the cleaned filename
     const defaultTitle = cleanFilenameAsTitle(file.name);
-    
-    // Check if the user has renamed it locally
     const override = getMetadataOverride(file.id);
 
     return {
@@ -198,38 +255,68 @@ export async function loadMovies(forceRefresh = false): Promise<Movie[]> {
 
   setCachedCatalog(movies);
 
-  // Fetch TMDB posters for movies that don't have a custom poster yet
-  if (appConfig.tmdbApiKey) {
-    fetchMissingPosters(movies);
-  }
+  // Fetch posters in background for movies that don't have a saved poster override yet
+  fetchMissingPosters(movies);
   return movies;
 }
 
-async function fetchMissingPosters(movies: Movie[]) {
-  let updated = false;
-  for (const movie of movies) {
-    const override = getMetadataOverride(movie.id);
-    if (!override?.posterUrl) {
-      console.log(`[TMDB] Fetching poster for: "${movie.title}"`);
-      const tmdbPoster = await fetchTmdbPoster(movie.title);
-      if (tmdbPoster) {
-        console.log(`[TMDB] Found poster for "${movie.title}":`, tmdbPoster);
-        const all = JSON.parse(localStorage.getItem('familyMovies_metadataOverrides') || '{}');
-        all[movie.id] = { ...all[movie.id], posterUrl: tmdbPoster };
-        localStorage.setItem('familyMovies_metadataOverrides', JSON.stringify(all));
-        updated = true;
-      } else {
-        console.log(`[TMDB] No poster found for "${movie.title}"`);
+function fetchMissingPosters(movies: Movie[]): Promise<void> {
+  if (activePosterFetchPromise) {
+    return activePosterFetchPromise;
+  }
+
+  const missing = movies.filter((m) => !getMetadataOverride(m.id)?.posterUrl);
+  if (missing.length === 0) {
+    return Promise.resolve();
+  }
+
+  activePosterFetchPromise = (async () => {
+    let updated = false;
+    const queue = [...missing];
+
+    const worker = async () => {
+      while (queue.length > 0) {
+        const movie = queue.shift();
+        if (!movie) break;
+
+        // Re-check in case it was updated concurrently
+        if (getMetadataOverride(movie.id)?.posterUrl) continue;
+
+        const posterUrl = await fetchTmdbPoster(movie.title);
+        if (posterUrl) {
+          try {
+            const all = JSON.parse(localStorage.getItem('familyMovies_metadataOverrides') || '{}');
+            all[movie.id] = { ...all[movie.id], posterUrl };
+            localStorage.setItem('familyMovies_metadataOverrides', JSON.stringify(all));
+            updated = true;
+          } catch {
+            // Ignore localStorage quota/write errors
+          }
+        }
       }
-    } else {
-      console.log(`[TMDB] Skipping "${movie.title}" - already has poster`);
+    };
+
+    const workers = Array.from(
+      { length: Math.min(POSTER_CONCURRENCY, missing.length) },
+      () => worker()
+    );
+    await Promise.all(workers);
+
+    if (updated) {
+      // Update cached catalog in-place so UI reloads instantly without extra Drive API calls
+      const cached = getCachedCatalog();
+      if (cached) {
+        setCachedCatalog(applyOverridesToMovies(cached));
+      } else {
+        clearCatalogCache();
+      }
+      window.dispatchEvent(new CustomEvent('posters-updated'));
     }
-  }
-  if (updated) {
-    console.log('[TMDB] Posters updated! Refreshing UI...');
-    clearCatalogCache();
-    window.dispatchEvent(new CustomEvent('posters-updated'));
-  }
+  })().finally(() => {
+    activePosterFetchPromise = null;
+  });
+
+  return activePosterFetchPromise;
 }
 
 export function sortMovies(movies: Movie[], mode: SortMode): Movie[] {

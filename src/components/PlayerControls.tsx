@@ -7,11 +7,25 @@ interface PlayerControlsProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   onBack: () => void;
   title: string;
+  onReloadStream?: (resumeAtTime?: number) => void;
+  onFallbackToPreview?: () => void;
 }
 
-const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title }) => {
+const SEEK_DEBOUNCE_MS = 260;
+const SEEK_WATCHDOG_MS = 5500;
+const STALL_WARNING_MS = 6000;
+
+const PlayerControls: React.FC<PlayerControlsProps> = ({
+  videoRef,
+  onBack,
+  title,
+  onReloadStream,
+  onFallbackToPreview,
+}) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isSeeking, setIsSeeking] = useState(false);
+  const [stallWarning, setStallWarning] = useState(false);
+  const [seekPreviewTime, setSeekPreviewTime] = useState<number | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
@@ -19,8 +33,28 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [viewMode, setViewMode] = useState<ViewMode>('fit');
+
   const hideTimerRef = useRef<number | null>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
+  const showControlsRef = useRef(showControls);
+  showControlsRef.current = showControls;
+
+  // Seek debouncing & stall recovery refs
+  const pendingSeekRef = useRef<number | null>(null);
+  const seekDebounceTimerRef = useRef<number | null>(null);
+  const seekWatchdogTimerRef = useRef<number | null>(null);
+  const lastSeekTargetRef = useRef<number>(0);
+  const shouldPlayAfterSeekRef = useRef<boolean>(false);
+  const isInternalSeekPauseRef = useRef<boolean>(false);
+  const hasAutoRecoveredRef = useRef<boolean>(false);
+  const lastProgressTimeRef = useRef<number>(0);
+
+  const clearSeekWatchdog = useCallback(() => {
+    if (seekWatchdogTimerRef.current) {
+      clearTimeout(seekWatchdogTimerRef.current);
+      seekWatchdogTimerRef.current = null;
+    }
+  }, []);
 
   const showControlsTemporarily = useCallback(() => {
     setShowControls(true);
@@ -44,56 +78,150 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
     }
   });
 
+  const startSeekWatchdog = useCallback(
+    (targetTime: number) => {
+      clearSeekWatchdog();
+      seekWatchdogTimerRef.current = window.setTimeout(() => {
+        const video = videoRef.current;
+        if (!video) return;
+
+        // If playback already moved past the stall, nothing to recover
+        if (!video.seeking && !video.paused && video.readyState >= 3) {
+          setIsSeeking(false);
+          setStallWarning(false);
+          return;
+        }
+
+        if (!hasAutoRecoveredRef.current && onReloadStream) {
+          hasAutoRecoveredRef.current = true;
+          shouldPlayAfterSeekRef.current = true;
+          onReloadStream(targetTime);
+          seekWatchdogTimerRef.current = window.setTimeout(() => {
+            const v = videoRef.current;
+            if (v && (v.seeking || v.readyState < 3)) {
+              setStallWarning(true);
+            }
+          }, STALL_WARNING_MS);
+        } else {
+          setStallWarning(true);
+        }
+      }, SEEK_WATCHDOG_MS);
+    },
+    [clearSeekWatchdog, onReloadStream, videoRef]
+  );
+
   // Sync with video element
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
 
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => { setIsPlaying(false); setShowControls(true); };
-    const onTimeUpdate = () => {
-      setCurrentTime(video.currentTime);
-      // If we were seeking and time is updating, seek completed successfully
-      setIsSeeking(false);
+    const onPlay = () => {
+      isInternalSeekPauseRef.current = false;
+      setIsPlaying(true);
     };
+
+    const onPlaying = () => {
+      isInternalSeekPauseRef.current = false;
+      shouldPlayAfterSeekRef.current = false;
+      hasAutoRecoveredRef.current = false;
+      setIsPlaying(true);
+      setIsSeeking(false);
+      setStallWarning(false);
+      clearSeekWatchdog();
+    };
+
+    const onPause = () => {
+      if (!isInternalSeekPauseRef.current) {
+        setIsPlaying(false);
+        setShowControls(true);
+      }
+    };
+
+    const onTimeUpdate = () => {
+      if (pendingSeekRef.current === null) {
+        setCurrentTime(video.currentTime);
+      }
+      if (Math.abs(video.currentTime - lastProgressTimeRef.current) > 0.2) {
+        lastProgressTimeRef.current = video.currentTime;
+        if (!video.seeking) {
+          setIsSeeking(false);
+          setStallWarning(false);
+          hasAutoRecoveredRef.current = false;
+          clearSeekWatchdog();
+        }
+      }
+    };
+
     const onDurationChange = () => setDuration(video.duration);
+
     const onVolumeChange = () => {
       setVolume(video.volume);
       setIsMuted(video.muted);
     };
-    const onEnded = () => { setIsPlaying(false); setShowControls(true); };
-    const onSeeking = () => setIsSeeking(true);
-    const onSeeked = () => {
-      // Minimal delay — just check if buffer is ready
-      setTimeout(() => {
-        if (video && !video.paused && video.readyState >= 3) {
-          setIsSeeking(false);
-          video.play().catch(() => {});
-        }
-        // Otherwise timeupdate/canplay will clear isSeeking
-      }, 50);
+
+    const onEnded = () => {
+      shouldPlayAfterSeekRef.current = false;
+      isInternalSeekPauseRef.current = false;
+      setIsPlaying(false);
+      setIsSeeking(false);
+      setShowControls(true);
+      clearSeekWatchdog();
     };
-    // Recovery from stall: when the browser stalls during a seek, 
-    // wait for new data then force resume
-    const onStalled = () => {
-      if (!video.paused) {
-        const stallRecovery = () => {
-          if (!video.paused && video.readyState >= 3) {
-            video.play().catch(() => {});
-          }
-          video.removeEventListener('canplay', stallRecovery);
-        };
-        video.addEventListener('canplay', stallRecovery);
-      }
-    };
-    const onWaiting = () => {
+
+    const onSeeking = () => {
       setIsSeeking(true);
     };
+
+    const onSeeked = () => {
+      if (shouldPlayAfterSeekRef.current) {
+        if (video.readyState >= 2) {
+          isInternalSeekPauseRef.current = false;
+          video.play().catch(() => {});
+        }
+        if (video.readyState >= 3) {
+          shouldPlayAfterSeekRef.current = false;
+          setIsSeeking(false);
+          setStallWarning(false);
+          clearSeekWatchdog();
+        }
+      } else if (video.readyState >= 2) {
+        setIsSeeking(false);
+        setStallWarning(false);
+        clearSeekWatchdog();
+      }
+    };
+
     const onCanPlay = () => {
       setIsSeeking(false);
+      setStallWarning(false);
+      clearSeekWatchdog();
+      if (shouldPlayAfterSeekRef.current && video.paused) {
+        shouldPlayAfterSeekRef.current = false;
+        isInternalSeekPauseRef.current = false;
+        video.play().catch(() => {});
+      }
+    };
+
+    const onWaiting = () => {
+      if (!video.paused || shouldPlayAfterSeekRef.current) {
+        setIsSeeking(true);
+        startSeekWatchdog(video.currentTime);
+      }
+    };
+
+    const onStalled = () => {
+      if (!video.paused) {
+        if (video.readyState >= 3) {
+          video.play().catch(() => {});
+        } else {
+          setIsSeeking(true);
+          startSeekWatchdog(video.currentTime);
+        }
+      }
     };
 
     video.addEventListener('play', onPlay);
+    video.addEventListener('playing', onPlaying);
     video.addEventListener('pause', onPause);
     video.addEventListener('timeupdate', onTimeUpdate);
     video.addEventListener('durationchange', onDurationChange);
@@ -104,9 +232,14 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
     video.addEventListener('stalled', onStalled);
     video.addEventListener('waiting', onWaiting);
     video.addEventListener('canplay', onCanPlay);
+    video.addEventListener('canplaythrough', onCanPlay);
 
     return () => {
+      clearSeekWatchdog();
+      if (seekDebounceTimerRef.current) clearTimeout(seekDebounceTimerRef.current);
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
       video.removeEventListener('play', onPlay);
+      video.removeEventListener('playing', onPlaying);
       video.removeEventListener('pause', onPause);
       video.removeEventListener('timeupdate', onTimeUpdate);
       video.removeEventListener('durationchange', onDurationChange);
@@ -117,8 +250,9 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
       video.removeEventListener('stalled', onStalled);
       video.removeEventListener('waiting', onWaiting);
       video.removeEventListener('canplay', onCanPlay);
+      video.removeEventListener('canplaythrough', onCanPlay);
     };
-  }, [videoRef]);
+  }, [videoRef, clearSeekWatchdog, startSeekWatchdog]);
 
   // Fullscreen change listener
   useEffect(() => {
@@ -146,10 +280,116 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
   useEffect(() => {
     if (isPlaying) {
       showControlsTemporarily();
-    } else {
+    } else if (!isInternalSeekPauseRef.current) {
       setShowControls(true);
     }
   }, [isPlaying, showControlsTemporarily]);
+
+  // Helper: check if a time is already in the browser's downloaded buffer
+  const isTimeBuffered = useCallback(
+    (time: number): boolean => {
+      const video = videoRef.current;
+      if (!video) return false;
+      for (let i = 0; i < video.buffered.length; i++) {
+        if (time >= video.buffered.start(i) && time <= video.buffered.end(i)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [videoRef]
+  );
+
+  // Execute a single clean seek using standard currentTime (avoids TV fastSeek/keyframe freezes)
+  const commitSeek = useCallback(
+    (targetTime: number) => {
+      const video = videoRef.current;
+      if (!video) return;
+
+      const maxDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
+      const clampedTime = Math.max(0, Math.min(maxDuration, targetTime));
+      const buffered = isTimeBuffered(clampedTime);
+      const wantPlay = shouldPlayAfterSeekRef.current || !video.paused;
+
+      lastSeekTargetRef.current = clampedTime;
+      hasAutoRecoveredRef.current = false;
+      setStallWarning(false);
+      setCurrentTime(clampedTime);
+
+      if (wantPlay) {
+        shouldPlayAfterSeekRef.current = true;
+      }
+
+      if (!buffered) {
+        setIsSeeking(true);
+        // Pause briefly before an unbuffered Range seek so TV hardware decoders flush cleanly
+        if (!video.paused) {
+          isInternalSeekPauseRef.current = true;
+          video.pause();
+        }
+        startSeekWatchdog(clampedTime);
+      } else {
+        clearSeekWatchdog();
+      }
+
+      video.currentTime = clampedTime;
+
+      if (buffered && wantPlay && video.paused) {
+        shouldPlayAfterSeekRef.current = false;
+        isInternalSeekPauseRef.current = false;
+        video.play().catch(() => {});
+      }
+    },
+    [videoRef, isTimeBuffered, startSeekWatchdog, clearSeekWatchdog]
+  );
+
+  const seek = useCallback(
+    (time: number) => {
+      if (seekDebounceTimerRef.current) {
+        clearTimeout(seekDebounceTimerRef.current);
+        seekDebounceTimerRef.current = null;
+      }
+      pendingSeekRef.current = null;
+      setSeekPreviewTime(null);
+      commitSeek(time);
+    },
+    [commitSeek]
+  );
+
+  const seekRelative = useCallback(
+    (delta: number) => {
+      const video = videoRef.current;
+      if (!video) return;
+
+      const maxDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Number.MAX_SAFE_INTEGER;
+      const baseTime = pendingSeekRef.current !== null ? pendingSeekRef.current : video.currentTime;
+      const targetTime = Math.max(0, Math.min(maxDuration, baseTime + delta));
+
+      if (!video.paused) {
+        shouldPlayAfterSeekRef.current = true;
+      }
+
+      pendingSeekRef.current = targetTime;
+      setCurrentTime(targetTime);
+      setSeekPreviewTime(targetTime);
+
+      if (seekDebounceTimerRef.current) {
+        clearTimeout(seekDebounceTimerRef.current);
+      }
+
+      // Coalesce rapid TV remote presses into one clean Range seek
+      seekDebounceTimerRef.current = window.setTimeout(() => {
+        const finalTarget = pendingSeekRef.current;
+        pendingSeekRef.current = null;
+        seekDebounceTimerRef.current = null;
+        setSeekPreviewTime(null);
+        if (finalTarget !== null) {
+          commitSeek(finalTarget);
+        }
+      }, SEEK_DEBOUNCE_MS);
+    },
+    [videoRef, commitSeek]
+  );
 
   // Keyboard controls for player
   useEffect(() => {
@@ -161,38 +401,44 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
       const target = e.target as HTMLElement;
       if (target.tagName === 'INPUT') return;
 
+      const controlsVisible = showControlsRef.current;
+
       switch (e.key) {
         case ' ':
         case 'Enter':
-          if (!showControls) {
+          if (!controlsVisible) {
             e.preventDefault();
-            if (video.paused) video.play();
-            else video.pause();
+            if (video.paused) {
+              isInternalSeekPauseRef.current = false;
+              video.play().catch(() => {});
+            } else {
+              video.pause();
+            }
           }
           // If controls are shown, useRemoteNavigation handles Enter
           break;
         case 'ArrowLeft':
-          if (!showControls) {
+          if (!controlsVisible) {
             e.preventDefault();
-            video.currentTime = Math.max(0, video.currentTime - 10);
+            seekRelative(-10);
             showControlsTemporarily();
           }
           break;
         case 'ArrowRight':
-          if (!showControls) {
+          if (!controlsVisible) {
             e.preventDefault();
-            video.currentTime = Math.min(video.duration, video.currentTime + 10);
+            seekRelative(10);
             showControlsTemporarily();
           }
           break;
         case 'ArrowUp':
-          if (!showControls) {
+          if (!controlsVisible) {
             e.preventDefault();
             showControlsTemporarily();
           }
           break;
         case 'ArrowDown':
-          if (!showControls) {
+          if (!controlsVisible) {
             e.preventDefault();
             showControlsTemporarily();
           } else {
@@ -213,7 +459,7 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
         case 'Escape':
         case 'Backspace':
           // useRemoteNavigation handles Backspace/Escape when controls are visible
-          if (!showControls) {
+          if (!controlsVisible) {
             e.preventDefault();
             if (document.fullscreenElement) {
               document.exitFullscreen();
@@ -227,71 +473,15 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
 
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [videoRef, onBack, showControlsTemporarily]);
+  }, [videoRef, onBack, showControlsTemporarily, seekRelative]);
 
   const togglePlay = () => {
     const video = videoRef.current;
     if (!video) return;
-    if (video.paused) video.play();
+    isInternalSeekPauseRef.current = false;
+    shouldPlayAfterSeekRef.current = false;
+    if (video.paused) video.play().catch(() => {});
     else video.pause();
-  };
-
-  // Helper: check if a time is already in the browser's downloaded buffer
-  const isTimeBuffered = (time: number): boolean => {
-    const video = videoRef.current;
-    if (!video) return false;
-    for (let i = 0; i < video.buffered.length; i++) {
-      if (time >= video.buffered.start(i) && time <= video.buffered.end(i)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  // Use fastSeek when available (faster but slightly less precise)
-  const performSeek = (video: HTMLVideoElement, time: number) => {
-    if ('fastSeek' in video && typeof video.fastSeek === 'function') {
-      video.fastSeek(time);
-    } else {
-      video.currentTime = time;
-    }
-  };
-
-  const seek = (time: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    const clampedTime = Math.max(0, Math.min(video.duration || 0, time));
-    const wasPlaying = !video.paused;
-    // Only show spinner if target is NOT already buffered
-    if (!isTimeBuffered(clampedTime)) {
-      setIsSeeking(true);
-    }
-    performSeek(video, clampedTime);
-    if (wasPlaying) {
-      const resume = () => {
-        video.play().catch(() => {});
-        video.removeEventListener('canplay', resume);
-      };
-      video.addEventListener('canplay', resume);
-    }
-  };
-
-  const seekRelative = (delta: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    const targetTime = Math.max(0, Math.min(video.duration, video.currentTime + delta));
-    const wasPlaying = !video.paused;
-    if (!isTimeBuffered(targetTime)) {
-      setIsSeeking(true);
-    }
-    performSeek(video, targetTime);
-    if (wasPlaying) {
-      const resume = () => {
-        video.play().catch(() => {});
-        video.removeEventListener('canplay', resume);
-      };
-      video.addEventListener('canplay', resume);
-    }
   };
 
   const toggleMute = () => {
@@ -371,8 +561,75 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({ videoRef, onBack, title
         <div className="player-title">{title}</div>
       </div>
 
-      {/* Center play button or seeking spinner */}
-      {isSeeking ? (
+      {/* Seek preview badge while tapping remote */}
+      {seekPreviewTime !== null && (
+        <div
+          style={{
+            position: 'absolute',
+            top: '38%',
+            left: '50%',
+            transform: 'translate(-50%, -50%)',
+            background: 'rgba(0, 0, 0, 0.85)',
+            color: '#fff',
+            padding: '10px 20px',
+            borderRadius: '8px',
+            fontSize: '1.25rem',
+            fontWeight: 700,
+            zIndex: 30,
+            pointerEvents: 'none',
+            border: '1px solid rgba(255, 255, 255, 0.2)',
+          }}
+        >
+          {formatTime(seekPreviewTime)}
+        </div>
+      )}
+
+      {/* Center play button, seeking spinner, or stall recovery prompt */}
+      {stallWarning ? (
+        <div
+          style={{
+            position: 'absolute',
+            top: '50%',
+            left: '50%',
+            transform: 'translate(-50%, -50%)',
+            background: 'rgba(0, 0, 0, 0.92)',
+            border: '1px solid rgba(255, 255, 255, 0.2)',
+            borderRadius: '12px',
+            padding: '20px 24px',
+            textAlign: 'center',
+            zIndex: 35,
+            maxWidth: '90vw',
+          }}
+        >
+          <p style={{ marginBottom: '14px', color: '#fff', fontSize: '16px' }}>
+            Stream stalled while seeking on this device.
+          </p>
+          <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
+            {onReloadStream && (
+              <button
+                className="btn-primary"
+                onClick={() => {
+                  setStallWarning(false);
+                  hasAutoRecoveredRef.current = false;
+                  onReloadStream(lastSeekTargetRef.current || currentTime);
+                }}
+                data-focusable="true"
+              >
+                ↻ Retry Stream
+              </button>
+            )}
+            {onFallbackToPreview && (
+              <button
+                className="btn-secondary"
+                onClick={onFallbackToPreview}
+                data-focusable="true"
+              >
+                ▶ Google Drive Player
+              </button>
+            )}
+          </div>
+        </div>
+      ) : isSeeking ? (
         <div className="player-center-seeking">
           <div className="loading-spinner large" />
         </div>

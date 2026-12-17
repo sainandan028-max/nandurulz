@@ -122,6 +122,14 @@ const Home: React.FC = () => {
           <h1 className="app-title">{appConfig.siteName}</h1>
           <div className="header-actions">
             <SearchBar onSearch={handleSearch} />
+            <button
+              className="btn-secondary"
+              onClick={() => navigate('/upload')}
+              data-focusable="true"
+              style={{ padding: '8px 12px', fontSize: '14px', whiteSpace: 'nowrap' }}
+            >
+              ⬆ Upload
+            </button>
             {isAuthenticated ? (
               <button
                 className="btn-secondary"

@@ -1,0 +1,18 @@
+{
+  "name": "nandurules-upload-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Torrent-to-Google-Drive upload bridge for NanduRulz (deployable on Render)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "webtorrent": "^3.0.21"
+  }
+}

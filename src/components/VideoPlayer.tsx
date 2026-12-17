@@ -1,6 +1,6 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import type { Movie } from '../types/movie';
-import { getDrivePreviewUrl, getDriveViewUrl } from '../services/drive';
+import { getDrivePreviewUrl } from '../services/drive';
 import { getProgress } from '../services/playback';
 import { usePlaybackProgress } from '../hooks/usePlaybackProgress';
 import PlayerControls from './PlayerControls';
@@ -12,8 +12,6 @@ interface VideoPlayerProps {
   onBack: () => void;
 }
 
-type PlayerMode = 'direct' | 'preview' | 'error';
-
 const VideoPlayer: React.FC<VideoPlayerProps> = ({
   movie,
   startFromBeginning = false,
@@ -21,11 +19,18 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
 }) => {
   const [playerMode, setPlayerMode] = useState<'direct' | 'preview'>('direct');
   const [isLoading, setIsLoading] = useState(true);
-  const [errorMessage, setErrorMessage] = useState('');
   const [showStandaloneBar, setShowStandaloneBar] = useState(true);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hasSetInitialTime = useRef(false);
+  const pendingResumeTimeRef = useRef<number | null>(null);
   const standaloneTimerRef = useRef<number | null>(null);
+
+  // Reset initial time flag when switching movies
+  useEffect(() => {
+    hasSetInitialTime.current = false;
+    pendingResumeTimeRef.current = null;
+    setIsLoading(true);
+  }, [movie.driveFileId]);
 
   // Auto-hide standalone bar
   const showStandaloneBarTemporarily = useCallback(() => {
@@ -59,15 +64,31 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     enabled: playerMode === 'direct',
   });
 
-  // Build the direct URL using a streaming-compatible approach
-  const getDirectStreamUrl = useCallback(() => {
-    // Use the OAuth access token if available to bypass quotas, otherwise fallback to API key
-    const authParam = localStorage.getItem('gdrive_access_token')
-      ? `access_token=${localStorage.getItem('gdrive_access_token')}`
-      : `key=${appConfig.googleApiKey}`;
+  // Memoize direct stream URL so UI re-renders never disturb the active <video> src
+  const directStreamUrl = useMemo(() => {
+    const token = localStorage.getItem('gdrive_access_token');
+    const authParam = token
+      ? `access_token=${encodeURIComponent(token)}`
+      : `key=${encodeURIComponent(appConfig.googleApiKey)}`;
 
     return `https://www.googleapis.com/drive/v3/files/${movie.driveFileId}?alt=media&${authParam}`;
   }, [movie.driveFileId]);
+
+  // Reload the <video> pipeline at a target timestamp (recovers wedged TV hardware decoders / dropped Range connections)
+  const handleReloadStream = useCallback((resumeAtTime?: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const targetTime =
+      typeof resumeAtTime === 'number' && !isNaN(resumeAtTime)
+        ? Math.max(0, resumeAtTime)
+        : video.currentTime || 0;
+
+    pendingResumeTimeRef.current = targetTime;
+    hasSetInitialTime.current = false;
+    setIsLoading(true);
+    video.load();
+  }, []);
 
   // Set initial time after video loads metadata
   useEffect(() => {
@@ -78,7 +99,11 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setIsLoading(false);
       if (!hasSetInitialTime.current) {
         hasSetInitialTime.current = true;
-        if (!startFromBeginning) {
+        if (pendingResumeTimeRef.current !== null) {
+          const target = Math.min(pendingResumeTimeRef.current, video.duration || pendingResumeTimeRef.current);
+          pendingResumeTimeRef.current = null;
+          video.currentTime = Math.max(0, target);
+        } else if (!startFromBeginning) {
           const progress = getProgress(movie.driveFileId);
           if (progress && !progress.completed && progress.currentTime > 10) {
             video.currentTime = progress.currentTime;
@@ -123,28 +148,10 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <p>Loading video stream...</p>
             </div>
           )}
-          {errorMessage && (
-            <div className="player-error-toast" style={{
-              position: 'absolute', top: 80, left: '50%', transform: 'translateX(-50%)', background: 'rgba(0,0,0,0.9)', border: '1px solid #ff4444', color: 'white', padding: '20px', borderRadius: 8, zIndex: 9999, textAlign: 'center', maxWidth: 600
-            }}>
-              <p style={{ margin: '0 0 15px 0' }}>{errorMessage}</p>
-              <div style={{ display: 'flex', gap: '15px', justifyContent: 'center', flexWrap: 'wrap' }}>
-                <button
-                  className="btn-primary"
-                  onClick={() => setPlayerMode('preview')}
-                  style={{ padding: '10px 20px', fontSize: '16px', cursor: 'pointer' }}
-                  data-focusable="true"
-                >
-                  ▶ Google Drive Player
-                </button>
-
-              </div>
-            </div>
-          )}
           <video
             ref={videoRef}
             className="player-video"
-            src={getDirectStreamUrl()}
+            src={directStreamUrl}
             playsInline
             preload="auto"
             style={{ width: '100%', height: '100%', objectFit: 'contain' }}
@@ -153,6 +160,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
             videoRef={videoRef}
             onBack={onBack}
             title={movie.title}
+            onReloadStream={handleReloadStream}
+            onFallbackToPreview={() => setPlayerMode('preview')}
           />
         </>
       ) : (
