@@ -82,6 +82,7 @@ if ((-not $createdNew) -or $existingSsh) {
   exit 0
 }
 Set-Content -Path $pidFile -Value $PID
+Remove-Item $activeUrlFile -ErrorAction SilentlyContinue
 
 function Write-Log([string]$msg) {
   $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg"
@@ -222,6 +223,7 @@ try {
     }
 
     Write-Log "Tunnel disconnected; reconnecting in 5s..."
+    Remove-Item $activeUrlFile -ErrorAction SilentlyContinue
     Unregister-TunnelFromRender
     Start-Sleep -Seconds 5
   }
@@ -229,6 +231,6 @@ try {
   if ($tunnelUrl) { Unregister-TunnelFromRender }
   if ($sshProc -and -not $sshProc.HasExited) { Stop-Process -Id $sshProc.Id -Force -ErrorAction SilentlyContinue }
   if ($serverProc -and -not $serverProc.HasExited) { Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue }
-  Remove-Item $sshOut, $sshErr, $pidFile -ErrorAction SilentlyContinue
+  Remove-Item $sshOut, $sshErr, $pidFile, $activeUrlFile -ErrorAction SilentlyContinue
   try { $mutex.ReleaseMutex() | Out-Null; $mutex.Dispose() } catch {}
 }
