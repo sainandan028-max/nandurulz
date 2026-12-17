@@ -12,10 +12,16 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import httpx
+import spaces
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+
+
+@spaces.GPU
+def _zerogpu_stub() -> str:
+    return "ok"
 
 PORT = int(os.environ.get("PORT", "7860"))
 ARIA2_RPC_PORT = int(os.environ.get("ARIA2_RPC_PORT", "6800"))
