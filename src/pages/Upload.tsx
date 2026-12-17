@@ -28,6 +28,8 @@ import {
   getTransferHistory,
   recordTransferHistory,
   clearTransferHistory,
+  tryAcquireFailoverLock,
+  releaseFailoverLock,
   DirectResumableUploader,
   type BridgeKind,
   type BridgeMode,
@@ -78,8 +80,9 @@ const UploadPage: React.FC = () => {
   const [justCompletedTitle, setJustCompletedTitle] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
-  const recordedIdsRef = useRef<Set<string>>(new Set());
+  const recordedIdsRef = useRef<Set<string>>(new Set(getTransferHistory().map((h) => h.id)));
   const jobFailureCountsRef = useRef<Record<string, number>>({});
+  const syncInFlightRef = useRef<boolean>(false);
 
   // Direct resumable file upload state
   const [selectedVideo, setSelectedVideo] = useState<File | null>(null);
@@ -212,100 +215,111 @@ const UploadPage: React.FC = () => {
 
   // Sync active jobs across BOTH tracked job refs and any online servers
   const syncAllJobs = useCallback(async () => {
-    const secret = getSavedBridgeSecret();
-    const refs = getTrackedJobRefs();
-    const collected = new Map<string, UploadJob>();
-    let combinedDisk = 0;
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      const secret = getSavedBridgeSecret();
+      const refs = getTrackedJobRefs();
+      const collected = new Map<string, UploadJob>();
+      let combinedDisk = 0;
 
-    // 1. Poll every tracked active job from its owning server
-    for (const ref of refs) {
-      try {
-        const { job } = await fetchTorrentJobStatus(ref.serverUrl, ref.id, secret, ref.serverKind);
-        jobFailureCountsRef.current[ref.id] = 0;
+      // 1. Poll every tracked active job from its owning server
+      for (const ref of refs) {
+        try {
+          const { job } = await fetchTorrentJobStatus(ref.serverUrl, ref.id, secret, ref.serverKind);
+          jobFailureCountsRef.current[ref.id] = 0;
 
-        if (isJobInProgress(job)) {
-          collected.set(job.id, job);
-          combinedDisk += job.serverDiskBytes || 0;
-        } else {
-          syncHistoryFromJobs([job]);
-          removeTrackedJobRef(ref.id);
-        }
-      } catch (err: any) {
-        if (err?.status === 404) {
-          removeTrackedJobRef(ref.id);
-          continue;
-        }
+          if (isJobInProgress(job)) {
+            collected.set(job.id, job);
+            combinedDisk += job.serverDiskBytes || 0;
+          } else {
+            syncHistoryFromJobs([job]);
+            removeTrackedJobRef(ref.id);
+          }
+        } catch (err: any) {
+          if (err?.status === 404) {
+            removeTrackedJobRef(ref.id);
+            continue;
+          }
 
-        const count = (jobFailureCountsRef.current[ref.id] || 0) + 1;
-        jobFailureCountsRef.current[ref.id] = count;
+          const count = (jobFailureCountsRef.current[ref.id] || 0) + 1;
+          jobFailureCountsRef.current[ref.id] = count;
 
-        // Auto-failover: if a Laptop job drops mid-transfer while browser is online & mode is Auto, re-queue on Render!
-        if (
-          navigator.onLine &&
-          bridgeMode === 'auto' &&
-          ref.serverKind === 'laptop' &&
-          count >= 3 &&
-          renderUrl &&
-          (ref.magnetUri || ref.torrentBase64)
-        ) {
-          try {
-            const token = await ensureDriveUploadToken();
-            if (token) {
-              setFailoverNotice(`Laptop went offline — moving "${ref.fileName || 'download'}" to Render Cloud...`);
-              await wakeBridgeServer(renderUrl);
-              const failoverJob = await createTorrentUploadJob({
-                baseUrl: renderUrl,
-                serverKind: 'render',
-                secret,
-                magnetUri: ref.magnetUri,
-                torrentBase64: ref.torrentBase64,
-                customTitle: ref.customTitle,
-                folderId: ref.folderId || appConfig.driveFolderId,
-                accessToken: token,
-              });
-              removeTrackedJobRef(ref.id);
-              collected.set(failoverJob.id, failoverJob);
-              setLaptopOnline(false);
-              setActiveKind('render');
-              setFailoverNotice(`"${failoverJob.fileName}" failed over to Render Cloud seamlessly.`);
-              continue;
+          // Auto-failover: if a Laptop job drops mid-transfer while browser is online & mode is Auto, re-queue on Render once!
+          if (
+            navigator.onLine &&
+            bridgeMode === 'auto' &&
+            ref.serverKind === 'laptop' &&
+            count >= 3 &&
+            renderUrl &&
+            (ref.magnetUri || ref.torrentBase64) &&
+            tryAcquireFailoverLock(ref.id)
+          ) {
+            try {
+              const token = await ensureDriveUploadToken();
+              if (token) {
+                setFailoverNotice(`Laptop went offline — moving "${ref.fileName || 'download'}" to Render Cloud...`);
+                await wakeBridgeServer(renderUrl);
+                const failoverJob = await createTorrentUploadJob({
+                  baseUrl: renderUrl,
+                  serverKind: 'render',
+                  secret,
+                  magnetUri: ref.magnetUri,
+                  torrentBase64: ref.torrentBase64,
+                  customTitle: ref.customTitle,
+                  folderId: ref.folderId || appConfig.driveFolderId,
+                  accessToken: token,
+                });
+                removeTrackedJobRef(ref.id);
+                collected.set(failoverJob.id, failoverJob);
+                setLaptopOnline(false);
+                setActiveKind('render');
+                setFailoverNotice(`"${failoverJob.fileName}" failed over to Render Cloud seamlessly.`);
+                continue;
+              }
+            } catch {
+              releaseFailoverLock(ref.id);
             }
-          } catch {
-            // Keep ref for retry
+          } else if (navigator.onLine && count >= 5) {
+            // Drop unreachable dead job ref so it doesn't accumulate repeated failure noise
+            removeTrackedJobRef(ref.id);
+            continue;
           }
+
+          const prevJob = jobsRef.current.find((j) => j.id === ref.id);
+          if (prevJob) collected.set(prevJob.id, prevJob);
         }
-
-        const prevJob = jobsRef.current.find((j) => j.id === ref.id);
-        if (prevJob) collected.set(prevJob.id, prevJob);
       }
-    }
 
-    // 2. Also discover jobs started from another device on currently online servers
-    const serverCandidates: Array<{ url: string; kind: BridgeKind }> = [];
-    if (laptopOnline && laptopUrl) serverCandidates.push({ url: laptopUrl, kind: 'laptop' });
-    if (renderOnline && renderUrl) serverCandidates.push({ url: renderUrl, kind: 'render' });
+      // 2. Also discover active jobs started from another device on currently online servers
+      const serverCandidates: Array<{ url: string; kind: BridgeKind }> = [];
+      if (laptopOnline && laptopUrl) serverCandidates.push({ url: laptopUrl, kind: 'laptop' });
+      if (renderOnline && renderUrl) serverCandidates.push({ url: renderUrl, kind: 'render' });
 
-    for (const srv of serverCandidates) {
-      try {
-        const res = await listTorrentJobs(srv.url, secret, srv.kind);
-        syncHistoryFromJobs(res.jobs);
-        for (const j of res.jobs) {
-          if (isJobInProgress(j) && !collected.has(j.id)) {
-            collected.set(j.id, j);
+      for (const srv of serverCandidates) {
+        try {
+          const res = await listTorrentJobs(srv.url, secret, srv.kind);
+          syncHistoryFromJobs(res.jobs);
+          for (const j of res.jobs) {
+            if (isJobInProgress(j) && !collected.has(j.id)) {
+              collected.set(j.id, j);
+            }
           }
+          if (res.totalServerDiskBytes > combinedDisk) {
+            combinedDisk = res.totalServerDiskBytes;
+          }
+        } catch {
+          // Ignore transient list errors
         }
-        if (res.totalServerDiskBytes > combinedDisk) {
-          combinedDisk = res.totalServerDiskBytes;
-        }
-      } catch {
-        // Ignore transient list errors
       }
-    }
 
-    const nextActive = Array.from(collected.values()).sort((a, b) => b.createdAt - a.createdAt);
-    setJobs(nextActive);
-    setTotalServerDiskBytes(combinedDisk);
-    setActiveUploadFlag(nextActive.length > 0 || getTrackedJobRefs().length > 0);
+      const nextActive = Array.from(collected.values()).sort((a, b) => b.createdAt - a.createdAt);
+      setJobs(nextActive);
+      setTotalServerDiskBytes(combinedDisk);
+      setActiveUploadFlag(nextActive.length > 0 || getTrackedJobRefs().length > 0);
+    } finally {
+      syncInFlightRef.current = false;
+    }
   }, [bridgeMode, laptopOnline, laptopUrl, renderOnline, renderUrl, syncHistoryFromJobs, ensureDriveUploadToken]);
 
   // Initial engine probe & restore on mount

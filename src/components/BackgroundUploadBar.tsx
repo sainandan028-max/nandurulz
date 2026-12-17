@@ -18,7 +18,10 @@ import {
   resumeTorrentJob,
   cancelTorrentJob,
   updateJobAccessToken,
+  getTransferHistory,
   recordTransferHistory,
+  tryAcquireFailoverLock,
+  releaseFailoverLock,
   isJobInProgress,
   formatBytes,
   formatSpeed,
@@ -38,7 +41,8 @@ const BackgroundUploadBar: React.FC = () => {
   const [completedBanner, setCompletedBanner] = useState<UploadJob | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const failureCountsRef = useRef<Record<string, number>>({});
-  const recordedIdsRef = useRef<Set<string>>(new Set());
+  const recordedIdsRef = useRef<Set<string>>(new Set(getTransferHistory().map((h) => h.id)));
+  const syncInFlightRef = useRef<boolean>(false);
 
   const recordFinishedJob = useCallback((j: UploadJob) => {
     if (['completed', 'cancelled', 'error'].includes(j.status) && !recordedIdsRef.current.has(j.id)) {
@@ -57,84 +61,91 @@ const BackgroundUploadBar: React.FC = () => {
   }, []);
 
   const syncJobs = useCallback(async () => {
-    const refs = getTrackedJobRefs();
-    if (refs.length === 0) {
-      setJobs([]);
-      setActiveUploadFlag(false);
-      return;
-    }
-
-    const secret = getSavedBridgeSecret();
-    const mode = getSavedBridgeMode();
-    const renderUrl = getSavedRenderUrl();
-    const activeJobs: UploadJob[] = [];
-
-    for (const ref of refs) {
-      try {
-        const { job } = await fetchTorrentJobStatus(ref.serverUrl, ref.id, secret, ref.serverKind);
-        failureCountsRef.current[ref.id] = 0;
-
-        if (isJobInProgress(job)) {
-          activeJobs.push(job);
-        } else {
-          recordFinishedJob(job);
-          removeTrackedJobRef(ref.id);
-          if (job.status === 'completed') {
-            clearCatalogCache();
-            window.dispatchEvent(new CustomEvent('library-refresh-needed'));
-            setCompletedBanner(job);
-          }
-        }
-      } catch (err: any) {
-        if (err?.status === 404) {
-          removeTrackedJobRef(ref.id);
-          continue;
-        }
-
-        const count = (failureCountsRef.current[ref.id] || 0) + 1;
-        failureCountsRef.current[ref.id] = count;
-
-        // Auto-failover Laptop -> Render mid-job if Laptop went offline while browser is online
-        if (
-          navigator.onLine &&
-          mode === 'auto' &&
-          ref.serverKind === 'laptop' &&
-          count >= 3 &&
-          renderUrl &&
-          accessToken &&
-          hasUploadAccess &&
-          (ref.magnetUri || ref.torrentBase64)
-        ) {
-          try {
-            await wakeBridgeServer(renderUrl);
-            const newJob = await createTorrentUploadJob({
-              baseUrl: renderUrl,
-              serverKind: 'render',
-              secret,
-              magnetUri: ref.magnetUri,
-              torrentBase64: ref.torrentBase64,
-              customTitle: ref.customTitle,
-              folderId: ref.folderId || appConfig.driveFolderId,
-              accessToken,
-            });
-            removeTrackedJobRef(ref.id);
-            activeJobs.push(newJob);
-            continue;
-          } catch {
-            // Render unreachable too; keep existing ref for next retry
-          }
-        } else if (navigator.onLine && count >= 5) {
-          removeTrackedJobRef(ref.id);
-          continue;
-        }
-
-        const existing = jobsRef.current.find((j) => j.id === ref.id);
-        if (existing) activeJobs.push(existing);
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      const refs = getTrackedJobRefs();
+      if (refs.length === 0) {
+        setJobs([]);
+        setActiveUploadFlag(false);
+        return;
       }
-    }
 
-    setJobs(activeJobs);
-    setActiveUploadFlag(getTrackedJobRefs().length > 0);
+      const secret = getSavedBridgeSecret();
+      const mode = getSavedBridgeMode();
+      const renderUrl = getSavedRenderUrl();
+      const activeJobs: UploadJob[] = [];
+
+      for (const ref of refs) {
+        try {
+          const { job } = await fetchTorrentJobStatus(ref.serverUrl, ref.id, secret, ref.serverKind);
+          failureCountsRef.current[ref.id] = 0;
+
+          if (isJobInProgress(job)) {
+            activeJobs.push(job);
+          } else {
+            recordFinishedJob(job);
+            removeTrackedJobRef(ref.id);
+            if (job.status === 'completed') {
+              clearCatalogCache();
+              window.dispatchEvent(new CustomEvent('library-refresh-needed'));
+              setCompletedBanner(job);
+            }
+          }
+        } catch (err: any) {
+          if (err?.status === 404) {
+            removeTrackedJobRef(ref.id);
+            continue;
+          }
+
+          const count = (failureCountsRef.current[ref.id] || 0) + 1;
+          failureCountsRef.current[ref.id] = count;
+
+          // Auto-failover Laptop -> Render mid-job once if Laptop went offline while browser is online
+          if (
+            navigator.onLine &&
+            mode === 'auto' &&
+            ref.serverKind === 'laptop' &&
+            count >= 3 &&
+            renderUrl &&
+            accessToken &&
+            hasUploadAccess &&
+            (ref.magnetUri || ref.torrentBase64) &&
+            tryAcquireFailoverLock(ref.id)
+          ) {
+            try {
+              await wakeBridgeServer(renderUrl);
+              const newJob = await createTorrentUploadJob({
+                baseUrl: renderUrl,
+                serverKind: 'render',
+                secret,
+                magnetUri: ref.magnetUri,
+                torrentBase64: ref.torrentBase64,
+                customTitle: ref.customTitle,
+                folderId: ref.folderId || appConfig.driveFolderId,
+                accessToken,
+              });
+              removeTrackedJobRef(ref.id);
+              activeJobs.push(newJob);
+              continue;
+            } catch {
+              releaseFailoverLock(ref.id);
+            }
+          } else if (navigator.onLine && count >= 5) {
+            removeTrackedJobRef(ref.id);
+            continue;
+          }
+
+          const existing = jobsRef.current.find((j) => j.id === ref.id);
+          if (existing) activeJobs.push(existing);
+        }
+      }
+
+      setJobs(activeJobs);
+      setActiveUploadFlag(getTrackedJobRefs().length > 0);
+    } finally {
+      syncInFlightRef.current = false;
+    }
   }, [recordFinishedJob, accessToken, hasUploadAccess]);
 
   useEffect(() => {

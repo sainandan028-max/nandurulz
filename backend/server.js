@@ -161,7 +161,7 @@ function sanitizeJob(job) {
 }
 
 function trimOldJobs() {
-  const cutoffMs = Date.now() - 10 * 60 * 1000;
+  const cutoffMs = Date.now() - 2 * 60 * 1000;
   for (const j of jobs.values()) {
     if (['completed', 'error', 'cancelled'].includes(j.status) && j.updatedAt < cutoffMs) {
       jobs.delete(j.id);

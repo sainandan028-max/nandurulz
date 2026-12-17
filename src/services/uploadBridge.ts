@@ -86,16 +86,44 @@ export interface TransferHistoryItem {
   finishedAt: number;
 }
 
+function dedupeHistoryItems(items: TransferHistoryItem[]): TransferHistoryItem[] {
+  const seenIds = new Set<string>();
+  const seenInterrupted = new Set<string>();
+  const result: TransferHistoryItem[] = [];
+
+  // Iterate newest-first so collapsing duplicates always keeps the latest record
+  const sorted = [...items].sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0));
+  for (const item of sorted) {
+    if (!item || typeof item !== 'object' || typeof item.id !== 'string' || typeof item.fileName !== 'string') {
+      continue;
+    }
+    if (seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+
+    if (item.status === 'error' || item.status === 'cancelled') {
+      const key = `${item.status}:${item.fileName.trim().toLowerCase()}`;
+      if (seenInterrupted.has(key)) continue;
+      seenInterrupted.add(key);
+    }
+
+    result.push(item);
+    if (result.length >= MAX_HISTORY_ITEMS) break;
+  }
+
+  return result;
+}
+
 export function getTransferHistory(): TransferHistoryItem[] {
   try {
     const raw = localStorage.getItem(TRANSFER_HISTORY_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (x): x is TransferHistoryItem =>
-        Boolean(x) && typeof x === 'object' && typeof x.fileName === 'string' && typeof x.id === 'string'
-    );
+    const cleaned = dedupeHistoryItems(parsed as TransferHistoryItem[]);
+    if (cleaned.length !== parsed.length) {
+      localStorage.setItem(TRANSFER_HISTORY_KEY, JSON.stringify(cleaned));
+    }
+    return cleaned;
   } catch {
     return [];
   }
@@ -103,8 +131,7 @@ export function getTransferHistory(): TransferHistoryItem[] {
 
 export function recordTransferHistory(item: TransferHistoryItem): TransferHistoryItem[] {
   const existing = getTransferHistory();
-  const filtered = existing.filter((x) => x.id !== item.id);
-  const next = [item, ...filtered].slice(0, MAX_HISTORY_ITEMS);
+  const next = dedupeHistoryItems([item, ...existing]);
   try {
     localStorage.setItem(TRANSFER_HISTORY_KEY, JSON.stringify(next));
   } catch {
@@ -112,6 +139,29 @@ export function recordTransferHistory(item: TransferHistoryItem): TransferHistor
   }
   window.dispatchEvent(new CustomEvent('transfer-history-updated'));
   return next;
+}
+
+export function tryAcquireFailoverLock(jobId: string): boolean {
+  const key = `nandurulz_failover_lock_${jobId}`;
+  const now = Date.now();
+  try {
+    const existing = Number(localStorage.getItem(key) || '0');
+    if (existing && now - existing < 90_000) {
+      return false;
+    }
+    localStorage.setItem(key, String(now));
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function releaseFailoverLock(jobId: string): void {
+  try {
+    localStorage.removeItem(`nandurulz_failover_lock_${jobId}`);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function clearTransferHistory(): void {
