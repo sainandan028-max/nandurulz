@@ -590,6 +590,14 @@ async function runTorrentJob(job, torrentSource) {
   });
 }
 
+app.get('/', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'nandurules-upload-bridge',
+    health: '/health',
+  });
+});
+
 app.get('/health', async (_req, res) => {
   const activeCount = Array.from(jobs.values()).filter((j) =>
     ['metadata', 'downloading', 'uploading', 'paused'].includes(j.status)
