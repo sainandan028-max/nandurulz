@@ -11,17 +11,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import spaces  # Must be imported before gradio/fastapi on ZeroGPU Spaces
+import gradio as gr
 import httpx
-import spaces
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import JSONResponse
 
 
 @spaces.GPU
-def _zerogpu_stub() -> str:
-    return "ok"
+def _zerogpu_status() -> str:
+    return "Upload Bridge Online"
 
 PORT = int(os.environ.get("PORT", "7860"))
 ARIA2_RPC_PORT = int(os.environ.get("ARIA2_RPC_PORT", "6800"))
@@ -655,19 +656,6 @@ app.add_middleware(
 )
 
 
-@app.get("/", response_class=HTMLResponse)
-async def root_status():
-    return """
-    <html>
-      <body style="background:#000;color:#fff;font-family:sans-serif;padding:40px;">
-        <h2>NanduRulz Torrent-to-Drive Bridge (aria2c)</h2>
-        <p>Status: <strong style="color:#34d399;">Running</strong></p>
-        <p>Health endpoint: <a href="/health" style="color:#79b8f3;">/health</a></p>
-      </body>
-    </html>
-    """
-
-
 @app.get("/health")
 async def health():
     active_count = sum(1 for j in jobs.values() if j["status"] in ("metadata", "downloading", "uploading", "paused"))
@@ -906,6 +894,15 @@ async def cancel_job(job_id: str, x_upload_secret: Optional[str] = Header(defaul
     cleanup_job_files(job)
 
     return {"job": sanitize_job(job)}
+
+
+with gr.Blocks(title="Upload Bridge") as demo:
+    gr.Markdown("## Cloud Upload Bridge\nService is online.")
+    status_btn = gr.Button("Check Status")
+    status_out = gr.Textbox(label="Status", value="Online")
+    status_btn.click(fn=_zerogpu_status, outputs=status_out)
+
+app = gr.mount_gradio_app(app, demo, path="/")
 
 
 if __name__ == "__main__":
