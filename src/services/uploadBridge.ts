@@ -2,7 +2,8 @@ import appConfig from '../config/appConfig';
 
 export interface UploadJob {
   id: string;
-  status: 'metadata' | 'downloading' | 'uploading' | 'completed' | 'error' | 'cancelled';
+  status: 'metadata' | 'downloading' | 'uploading' | 'paused' | 'completed' | 'error' | 'cancelled';
+  pausedStage: 'downloading' | 'uploading' | null;
   stageMessage: string;
   fileName: string;
   totalBytes: number;
@@ -12,6 +13,8 @@ export interface UploadJob {
   numPeers: number;
   uploadedBytes: number;
   uploadProgress: number;
+  uploadSpeed: number;
+  serverDiskBytes: number;
   driveFileId: string | null;
   error: string | null;
   createdAt: number;
@@ -23,10 +26,17 @@ export interface BridgeHealth {
   service: string;
   requiresSecret: boolean;
   activeJobs: number;
+  totalServerDiskBytes: number;
+}
+
+export interface JobsListResponse {
+  jobs: UploadJob[];
+  totalServerDiskBytes: number;
 }
 
 const BRIDGE_URL_KEY = 'nandurules_uploadBridgeUrl';
 const BRIDGE_SECRET_KEY = 'nandurules_uploadBridgeSecret';
+const ACTIVE_UPLOAD_FLAG_KEY = 'nandurules_hasActiveUpload';
 
 export function getSavedBridgeUrl(): string {
   return (localStorage.getItem(BRIDGE_URL_KEY) || appConfig.uploadBridgeUrl || '').trim();
@@ -44,6 +54,23 @@ export function getSavedBridgeSecret(): string {
 
 export function saveBridgeSecret(secret: string): void {
   localStorage.setItem(BRIDGE_SECRET_KEY, secret);
+}
+
+export function setActiveUploadFlag(active: boolean): void {
+  if (active) {
+    localStorage.setItem(ACTIVE_UPLOAD_FLAG_KEY, '1');
+  } else {
+    localStorage.removeItem(ACTIVE_UPLOAD_FLAG_KEY);
+  }
+  window.dispatchEvent(new CustomEvent('upload-jobs-changed'));
+}
+
+export function hasActiveUploadFlag(): boolean {
+  return localStorage.getItem(ACTIVE_UPLOAD_FLAG_KEY) === '1';
+}
+
+export function isJobInProgress(job: UploadJob): boolean {
+  return ['metadata', 'downloading', 'uploading', 'paused'].includes(job.status);
 }
 
 function buildHeaders(secret?: string): Record<string, string> {
@@ -122,6 +149,7 @@ export async function createTorrentUploadJob(params: {
   if (!response.ok) {
     throw new Error(data.error || `Upload server error (${response.status})`);
   }
+  setActiveUploadFlag(true);
   return data.job as UploadJob;
 }
 
@@ -129,7 +157,7 @@ export async function fetchTorrentJobStatus(
   baseUrl: string,
   jobId: string,
   secret?: string
-): Promise<UploadJob> {
+): Promise<{ job: UploadJob; totalServerDiskBytes: number }> {
   const url = baseUrl.trim().replace(/\/+$/, '');
   const response = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}`, {
     headers: buildHeaders(secret),
@@ -138,13 +166,16 @@ export async function fetchTorrentJobStatus(
   if (!response.ok) {
     throw new Error(data.error || `Failed to fetch job (${response.status})`);
   }
-  return data.job as UploadJob;
+  return {
+    job: data.job as UploadJob,
+    totalServerDiskBytes: Number(data.totalServerDiskBytes || 0),
+  };
 }
 
 export async function listTorrentJobs(
   baseUrl: string,
   secret?: string
-): Promise<UploadJob[]> {
+): Promise<JobsListResponse> {
   const url = baseUrl.trim().replace(/\/+$/, '');
   const response = await fetch(`${url}/api/jobs`, {
     headers: buildHeaders(secret),
@@ -153,7 +184,47 @@ export async function listTorrentJobs(
   if (!response.ok) {
     throw new Error(data.error || `Failed to list jobs (${response.status})`);
   }
-  return (data.jobs || []) as UploadJob[];
+  return {
+    jobs: (data.jobs || []) as UploadJob[],
+    totalServerDiskBytes: Number(data.totalServerDiskBytes || 0),
+  };
+}
+
+export async function pauseTorrentJob(
+  baseUrl: string,
+  jobId: string,
+  secret?: string
+): Promise<UploadJob> {
+  const url = baseUrl.trim().replace(/\/+$/, '');
+  const response = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}/pause`, {
+    method: 'POST',
+    headers: buildHeaders(secret),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || `Failed to pause job (${response.status})`);
+  }
+  return data.job as UploadJob;
+}
+
+export async function resumeTorrentJob(
+  baseUrl: string,
+  jobId: string,
+  accessToken?: string | null,
+  secret?: string
+): Promise<UploadJob> {
+  const url = baseUrl.trim().replace(/\/+$/, '');
+  const response = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}/resume`, {
+    method: 'POST',
+    headers: buildHeaders(secret),
+    body: JSON.stringify(accessToken ? { accessToken } : {}),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || `Failed to resume job (${response.status})`);
+  }
+  setActiveUploadFlag(true);
+  return data.job as UploadJob;
 }
 
 export async function cancelTorrentJob(
@@ -175,15 +246,17 @@ export async function cancelTorrentJob(
 
 /**
  * Direct browser-to-Google-Drive upload (no Render backend needed for local files).
+ * Supports live speed calculation and cancellation via AbortSignal.
  */
 export async function uploadLocalFileToDrive(params: {
   file: File;
   fileName?: string;
   folderId: string;
   accessToken: string;
-  onProgress?: (loaded: number, total: number) => void;
+  signal?: AbortSignal;
+  onProgress?: (loaded: number, total: number, speedBytesPerSec: number) => void;
 }): Promise<{ id: string; name: string }> {
-  const { file, folderId, accessToken, onProgress } = params;
+  const { file, folderId, accessToken, signal, onProgress } = params;
   const targetName = params.fileName?.trim() || file.name;
   const mimeType = file.type || 'video/mp4';
 
@@ -191,6 +264,7 @@ export async function uploadLocalFileToDrive(params: {
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name',
     {
       method: 'POST',
+      signal,
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json; charset=UTF-8',
@@ -219,13 +293,37 @@ export async function uploadLocalFileToDrive(params: {
     xhr.open('PUT', uploadUrl);
     xhr.setRequestHeader('Content-Type', mimeType);
 
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        onProgress?.(e.loaded, e.total);
+    let lastTime = Date.now();
+    let lastLoaded = 0;
+    let smoothedSpeed = 0;
+
+    const handleAbort = () => {
+      xhr.abort();
+      reject(new Error('Upload cancelled.'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        handleAbort();
+        return;
       }
+      signal.addEventListener('abort', handleAbort, { once: true });
+    }
+
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const now = Date.now();
+      const dt = (now - lastTime) / 1000;
+      if (dt >= 0.35) {
+        const instantSpeed = (e.loaded - lastLoaded) / dt;
+        smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.4 + instantSpeed * 0.6 : instantSpeed;
+        lastTime = now;
+        lastLoaded = e.loaded;
+      }
+      onProgress?.(e.loaded, e.total, Math.max(0, Math.round(smoothedSpeed)));
     };
 
     xhr.onload = () => {
+      signal?.removeEventListener('abort', handleAbort);
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText));
@@ -237,7 +335,10 @@ export async function uploadLocalFileToDrive(params: {
       }
     };
 
-    xhr.onerror = () => reject(new Error('Network error while uploading to Google Drive.'));
+    xhr.onerror = () => {
+      signal?.removeEventListener('abort', handleAbort);
+      reject(new Error('Network error while uploading to Google Drive.'));
+    };
     xhr.send(file);
   });
 }

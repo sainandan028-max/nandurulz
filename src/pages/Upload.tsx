@@ -8,10 +8,13 @@ import {
   saveBridgeUrl,
   getSavedBridgeSecret,
   saveBridgeSecret,
+  setActiveUploadFlag,
+  isJobInProgress,
   wakeBridgeServer,
   createTorrentUploadJob,
-  fetchTorrentJobStatus,
   listTorrentJobs,
+  pauseTorrentJob,
+  resumeTorrentJob,
   cancelTorrentJob,
   uploadLocalFileToDrive,
   formatBytes,
@@ -32,6 +35,7 @@ const UploadPage: React.FC = () => {
   const [bridgeSecret, setBridgeSecret] = useState<string>(getSavedBridgeSecret);
   const [serverStatus, setServerStatus] = useState<'idle' | 'waking' | 'ready' | 'error'>('idle');
   const [serverStatusText, setServerStatusText] = useState<string>('');
+  const [totalServerDiskBytes, setTotalServerDiskBytes] = useState<number>(0);
 
   // Torrent form state
   const [magnetUri, setMagnetUri] = useState<string>('');
@@ -43,17 +47,34 @@ const UploadPage: React.FC = () => {
 
   // Jobs list
   const [jobs, setJobs] = useState<UploadJob[]>([]);
+  const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
 
   // Direct file upload state
   const [selectedVideo, setSelectedVideo] = useState<File | null>(null);
   const [directTitle, setDirectTitle] = useState<string>('');
   const [directProgress, setDirectProgress] = useState<number>(0);
+  const [directLoadedBytes, setDirectLoadedBytes] = useState<number>(0);
+  const [directUploadSpeed, setDirectUploadSpeed] = useState<number>(0);
   const [directUploading, setDirectUploading] = useState<boolean>(false);
   const [directMessage, setDirectMessage] = useState<string | null>(null);
   const [directError, setDirectError] = useState<string | null>(null);
+  const directAbortRef = useRef<AbortController | null>(null);
 
-  const hasActiveJobs = jobs.some((j) => ['metadata', 'downloading', 'uploading'].includes(j.status));
+  const hasLiveJobs = jobs.some(isJobInProgress);
+
+  const refreshQueueFromServer = useCallback(
+    async (url: string, secret: string) => {
+      const data = await listTorrentJobs(url, secret);
+      setJobs(data.jobs);
+      setTotalServerDiskBytes(data.totalServerDiskBytes);
+      setActiveUploadFlag(data.jobs.some(isJobInProgress));
+      if (data.jobs.some((j) => j.status === 'completed')) {
+        clearCatalogCache();
+      }
+    },
+    []
+  );
 
   const handleWakeAndConnect = useCallback(async () => {
     const cleanUrl = saveBridgeUrl(bridgeUrl);
@@ -68,12 +89,14 @@ const UploadPage: React.FC = () => {
         setServerStatusText(`Connecting to Render server (attempt ${attempt}/${max})...`);
       });
       setServerStatus('ready');
+      setTotalServerDiskBytes(health.totalServerDiskBytes || 0);
       setServerStatusText(
-        `Connected (${health.activeJobs} active job${health.activeJobs === 1 ? '' : 's'})`
+        `Connected (${health.activeJobs} active job${health.activeJobs === 1 ? '' : 's'} • Server temp: ${formatBytes(
+          health.totalServerDiskBytes || 0
+        )})`
       );
       try {
-        const existing = await listTorrentJobs(cleanUrl, bridgeSecret);
-        setJobs(existing);
+        await refreshQueueFromServer(cleanUrl, bridgeSecret);
       } catch {
         // Ignore if secret isn't entered yet
       }
@@ -84,11 +107,25 @@ const UploadPage: React.FC = () => {
       setServerStatusText(msg);
       throw err;
     }
-  }, [bridgeUrl, bridgeSecret]);
+  }, [bridgeUrl, bridgeSecret, refreshQueueFromServer]);
 
-  // Poll active jobs every 2.5s (keeps Render awake while a torrent/upload runs)
+  // Restore queue automatically on mount when returning from Home/other pages
   useEffect(() => {
-    if (!hasActiveJobs || !bridgeUrl) {
+    const saved = getSavedBridgeUrl();
+    if (!saved) return;
+    void refreshQueueFromServer(saved, getSavedBridgeSecret())
+      .then(() => {
+        setServerStatus('ready');
+        setServerStatusText('Connected to Render upload bridge');
+      })
+      .catch(() => {
+        // Server may be sleeping; user can wake on demand or click Wake / Test Server
+      });
+  }, [refreshQueueFromServer]);
+
+  // Poll jobs every 2.5s while any job is running or paused
+  useEffect(() => {
+    if (!hasLiveJobs || !bridgeUrl) {
       if (pollTimerRef.current) {
         clearInterval(pollTimerRef.current);
         pollTimerRef.current = null;
@@ -97,28 +134,23 @@ const UploadPage: React.FC = () => {
     }
 
     const poll = async () => {
-      const active = jobs.filter((j) => ['metadata', 'downloading', 'uploading'].includes(j.status));
-      for (const job of active) {
-        try {
-          const updated = await fetchTorrentJobStatus(bridgeUrl, job.id, bridgeSecret);
-          setJobs((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-          if (updated.status === 'completed') {
-            clearCatalogCache();
-          }
-        } catch {
-          // Transient polling error; retry on next tick
-        }
+      try {
+        await refreshQueueFromServer(bridgeUrl, bridgeSecret);
+      } catch {
+        // Transient polling error; retry on next tick
       }
     };
 
-    pollTimerRef.current = window.setInterval(poll, 2500);
+    pollTimerRef.current = window.setInterval(() => {
+      void poll();
+    }, 2500);
     return () => {
       if (pollTimerRef.current) {
         clearInterval(pollTimerRef.current);
         pollTimerRef.current = null;
       }
     };
-  }, [hasActiveJobs, bridgeUrl, bridgeSecret, jobs]);
+  }, [hasLiveJobs, bridgeUrl, bridgeSecret, refreshQueueFromServer]);
 
   const handleTorrentFilePick = (file: File | null) => {
     if (!file) return;
@@ -186,12 +218,47 @@ const UploadPage: React.FC = () => {
     }
   };
 
-  const handleCancelJob = async (jobId: string) => {
+  const handlePauseJob = async (jobId: string) => {
+    setBusyJobId(jobId);
+    setFormError(null);
     try {
-      const updated = await cancelTorrentJob(bridgeUrl, jobId, bridgeSecret);
+      const updated = await pauseTorrentJob(bridgeUrl, jobId, bridgeSecret);
       setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
     } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Could not pause job.');
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  const handleResumeJob = async (jobId: string) => {
+    setBusyJobId(jobId);
+    setFormError(null);
+    try {
+      const token = await ensureDriveUploadToken();
+      const updated = await resumeTorrentJob(bridgeUrl, jobId, token, bridgeSecret);
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Could not resume job.');
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    setBusyJobId(jobId);
+    setFormError(null);
+    try {
+      const updated = await cancelTorrentJob(bridgeUrl, jobId, bridgeSecret);
+      setJobs((prev) => {
+        const next = prev.map((j) => (j.id === updated.id ? updated : j));
+        setActiveUploadFlag(next.some(isJobInProgress));
+        return next;
+      });
+    } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Could not cancel job.');
+    } finally {
+      setBusyJobId(null);
     }
   };
 
@@ -205,8 +272,13 @@ const UploadPage: React.FC = () => {
       return;
     }
 
+    const abortController = new AbortController();
+    directAbortRef.current = abortController;
+
     setDirectUploading(true);
     setDirectProgress(0);
+    setDirectLoadedBytes(0);
+    setDirectUploadSpeed(0);
     try {
       const token = await ensureDriveUploadToken();
       if (!token) {
@@ -219,19 +291,24 @@ const UploadPage: React.FC = () => {
         fileName: directTitle.trim() || selectedVideo.name,
         folderId: appConfig.driveFolderId,
         accessToken: token,
-        onProgress: (loaded, total) => {
+        signal: abortController.signal,
+        onProgress: (loaded, total, speed) => {
+          setDirectLoadedBytes(loaded);
+          setDirectUploadSpeed(speed);
           setDirectProgress(total > 0 ? Math.round((loaded / total) * 100) : 0);
         },
       });
 
       clearCatalogCache();
       setDirectProgress(100);
+      setDirectUploadSpeed(0);
       setDirectMessage(`"${uploaded.name}" uploaded to Google Drive!`);
       setSelectedVideo(null);
       setDirectTitle('');
     } catch (err) {
       setDirectError(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
+      directAbortRef.current = null;
       setDirectUploading(false);
     }
   };
@@ -249,7 +326,7 @@ const UploadPage: React.FC = () => {
         </button>
         <h1 className="admin-title">Upload Movies to Drive</h1>
         <p className="admin-subtitle">
-          Send a uTorrent / magnet link via your Render bridge, or upload a video file directly to Google Drive.
+          Paste a magnet link — Render downloads from torrent peers in the cloud and streams directly to Google Drive.
         </p>
       </header>
 
@@ -401,7 +478,7 @@ const UploadPage: React.FC = () => {
                   {submitting ? 'Starting Transfer...' : '⬇ Download & Save to Google Drive'}
                 </button>
                 <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                  Keep this tab open while downloading so free Render stays awake.
+                  Runs in the background while you browse NanduRulz; you can pause or cancel anytime.
                 </span>
               </div>
             </form>
@@ -409,16 +486,23 @@ const UploadPage: React.FC = () => {
             {/* Jobs List */}
             {jobs.length > 0 && (
               <div className="generated-section">
-                <h3>Transfer Queue</h3>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                  <h3>Transfer Queue</h3>
+                  <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+                    Total saved on Render server: <strong>{formatBytes(totalServerDiskBytes)}</strong>
+                  </span>
+                </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginTop: '12px' }}>
                   {jobs.map((job) => {
-                    const isRunning = ['metadata', 'downloading', 'uploading'].includes(job.status);
-                    const pct =
-                      job.status === 'uploading'
-                        ? job.uploadProgress
-                        : job.status === 'completed'
-                        ? 100
-                        : job.downloadProgress;
+                    const isActive = isJobInProgress(job);
+                    const isPaused = job.status === 'paused';
+                    const isUploadingStage =
+                      job.status === 'uploading' || (isPaused && job.pausedStage === 'uploading');
+                    const pct = isUploadingStage
+                      ? job.uploadProgress
+                      : job.status === 'completed'
+                      ? 100
+                      : job.downloadProgress;
 
                     return (
                       <div
@@ -437,14 +521,28 @@ const UploadPage: React.FC = () => {
                               {job.stageMessage}
                             </div>
                           </div>
-                          {isRunning ? (
-                            <button
-                              type="button"
-                              className="btn-secondary btn-small"
-                              onClick={() => void handleCancelJob(job.id)}
-                            >
-                              Cancel
-                            </button>
+                          {isActive ? (
+                            <div style={{ display: 'flex', gap: '8px' }}>
+                              <button
+                                type="button"
+                                className="btn-secondary btn-small"
+                                disabled={busyJobId === job.id}
+                                onClick={() =>
+                                  isPaused ? void handleResumeJob(job.id) : void handlePauseJob(job.id)
+                                }
+                              >
+                                {isPaused ? '▶ Resume' : '⏸ Pause'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary btn-small"
+                                style={{ color: 'var(--error)' }}
+                                disabled={busyJobId === job.id}
+                                onClick={() => void handleCancelJob(job.id)}
+                              >
+                                ✕ Cancel
+                              </button>
+                            </div>
                           ) : job.status === 'completed' ? (
                             <button
                               type="button"
@@ -474,6 +572,8 @@ const UploadPage: React.FC = () => {
                                   ? 'var(--error)'
                                   : job.status === 'completed'
                                   ? 'var(--success)'
+                                  : isPaused
+                                  ? 'var(--warning)'
                                   : 'var(--accent-gradient)',
                               transition: 'width 300ms ease',
                             }}
@@ -498,7 +598,7 @@ const UploadPage: React.FC = () => {
                                 {formatBytes(job.totalBytes)})
                               </span>
                               <span>
-                                {formatSpeed(job.downloadSpeed)} • {job.numPeers} peer{job.numPeers === 1 ? '' : 's'}
+                                Speed: {formatSpeed(job.downloadSpeed)} • {job.numPeers} peer{job.numPeers === 1 ? '' : 's'} • Saved on server: {formatBytes(job.serverDiskBytes)}
                               </span>
                             </>
                           )}
@@ -508,13 +608,29 @@ const UploadPage: React.FC = () => {
                                 Uploading to Drive: {job.uploadProgress}% ({formatBytes(job.uploadedBytes)} /{' '}
                                 {formatBytes(job.totalBytes)})
                               </span>
-                              <span>Streaming directly to your folder</span>
+                              <span>
+                                Upload Speed: {formatSpeed(job.uploadSpeed)} • Saved on server: {formatBytes(job.serverDiskBytes)}
+                              </span>
                             </>
+                          )}
+                          {job.status === 'paused' && (
+                            <>
+                              <span style={{ color: 'var(--warning)' }}>
+                                ⏸ Paused ({job.pausedStage === 'uploading' ? `Drive upload ${job.uploadProgress}%` : `Torrent ${job.downloadProgress}%`})
+                              </span>
+                              <span>Saved on server: {formatBytes(job.serverDiskBytes)}</span>
+                            </>
+                          )}
+                          {job.status === 'metadata' && (
+                            <span>Connecting to torrent swarm... • Saved on server: {formatBytes(job.serverDiskBytes)}</span>
                           )}
                           {job.status === 'completed' && (
                             <span style={{ color: 'var(--success)' }}>
-                              ✓ Saved to Google Drive ({formatBytes(job.totalBytes)})
+                              ✓ Saved to Google Drive ({formatBytes(job.totalBytes)}) • Server temp cleaned (0 B)
                             </span>
+                          )}
+                          {job.status === 'cancelled' && (
+                            <span>Cancelled • Server temp cleaned (0 B)</span>
                           )}
                           {job.status === 'error' && (
                             <span style={{ color: 'var(--error)' }}>Error: {job.error}</span>
@@ -562,7 +678,7 @@ const UploadPage: React.FC = () => {
               />
             </div>
 
-            {directUploading && (
+            {directUploading && selectedVideo && (
               <div style={{ marginBottom: '14px' }}>
                 <div
                   style={{
@@ -581,9 +697,12 @@ const UploadPage: React.FC = () => {
                     }}
                   />
                 </div>
-                <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '6px' }}>
-                  Uploading to Google Drive: {directProgress}%
-                </p>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--text-secondary)', marginTop: '6px' }}>
+                  <span>
+                    Uploading to Google Drive: {directProgress}% ({formatBytes(directLoadedBytes)} / {formatBytes(selectedVideo.size)})
+                  </span>
+                  <span>Speed: {formatSpeed(directUploadSpeed)}</span>
+                </div>
               </div>
             )}
 
@@ -602,9 +721,21 @@ const UploadPage: React.FC = () => {
               </div>
             )}
 
-            <button type="submit" className="btn-primary" disabled={directUploading || !selectedVideo}>
-              {directUploading ? `Uploading (${directProgress}%)...` : '⬆ Upload File to Google Drive'}
-            </button>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <button type="submit" className="btn-primary" disabled={directUploading || !selectedVideo}>
+                {directUploading ? `Uploading (${directProgress}%)...` : '⬆ Upload File to Google Drive'}
+              </button>
+              {directUploading && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ color: 'var(--error)' }}
+                  onClick={() => directAbortRef.current?.abort()}
+                >
+                  ✕ Cancel
+                </button>
+              )}
+            </div>
           </form>
         )}
       </main>

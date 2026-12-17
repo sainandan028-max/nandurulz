@@ -4,6 +4,7 @@ import Home from './pages/Home';
 import MoviePage from './pages/Movie';
 import AdminHelper from './pages/AdminHelper';
 import UploadPage from './pages/Upload';
+import BackgroundUploadBar from './components/BackgroundUploadBar';
 import { AuthProvider } from './contexts/AuthContext';
 
 const App: React.FC = () => {
@@ -16,6 +17,7 @@ const App: React.FC = () => {
           <Route path="/upload" element={<UploadPage />} />
           <Route path="/admin-helper" element={<AdminHelper />} />
         </Routes>
+        <BackgroundUploadBar />
       </HashRouter>
     </AuthProvider>
   );
