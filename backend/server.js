@@ -1,21 +1,27 @@
 import express from 'express';
 import cors from 'cors';
 import WebTorrent from 'webtorrent';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   uploadFileToDrive,
+  abortDriveUploadSession,
+  deleteDriveFile,
   guessVideoMimeType,
   UploadPausedError,
   UploadCancelledError,
+  UploadAuthError,
+  UploadNetworkError,
 } from './driveUpload.js';
 
 const PORT = Number(process.env.PORT || 8787);
 const DEFAULT_FOLDER_ID = process.env.DRIVE_FOLDER_ID || '';
 const UPLOAD_SECRET = (process.env.UPLOAD_SECRET || '').trim();
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').trim();
+const RENDER_EXTERNAL_URL = (process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
 const TEMP_ROOT = path.join(os.tmpdir(), 'nandurules-uploads');
 const VIDEO_EXT_RE = /\.(mp4|mkv|avi|mov|webm|m4v)$/i;
 const MAX_STORED_JOBS = 20;
@@ -66,14 +72,42 @@ async function getDirectorySizeBytes(dirPath) {
   }
 }
 
+async function hasInternetConnectivity() {
+  try {
+    await dns.lookup('www.googleapis.com');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** @type {Map<string, any>} */
 const jobs = new Map();
+
+// Self-keepalive ONLY while a job is actively downloading or uploading on Render,
+// so closing Chrome won't let Render sleep mid-transfer. Stops immediately when idle/paused.
+let keepaliveInterval = null;
+function syncKeepaliveTimer() {
+  if (!RENDER_EXTERNAL_URL) return;
+  const hasRunning = Array.from(jobs.values()).some((j) =>
+    ['metadata', 'downloading', 'uploading'].includes(j.status)
+  );
+  if (hasRunning && !keepaliveInterval) {
+    keepaliveInterval = setInterval(() => {
+      fetch(`${RENDER_EXTERNAL_URL}/health`).catch(() => {});
+    }, 8 * 60 * 1000);
+  } else if (!hasRunning && keepaliveInterval) {
+    clearInterval(keepaliveInterval);
+    keepaliveInterval = null;
+  }
+}
 
 function sanitizeJob(job) {
   return {
     id: job.id,
     status: job.status,
     pausedStage: job.pausedStage,
+    pausedReason: job.pausedReason,
     stageMessage: job.stageMessage,
     fileName: job.fileName,
     totalBytes: job.totalBytes,
@@ -93,6 +127,12 @@ function sanitizeJob(job) {
 }
 
 function trimOldJobs() {
+  const cutoffMs = Date.now() - 10 * 60 * 1000;
+  for (const j of jobs.values()) {
+    if (['completed', 'error', 'cancelled'].includes(j.status) && j.updatedAt < cutoffMs) {
+      jobs.delete(j.id);
+    }
+  }
   if (jobs.size <= MAX_STORED_JOBS) return;
   const entries = Array.from(jobs.values()).sort((a, b) => a.createdAt - b.createdAt);
   for (const j of entries) {
@@ -110,6 +150,13 @@ function pickBestVideoFile(files) {
   const nonSamples = videoFiles.filter((f) => !/\bsample\b/i.test(f.name));
   const pool = nonSamples.length > 0 ? nonSamples : videoFiles;
   return pool.sort((a, b) => b.length - a.length)[0];
+}
+
+function clearNetworkRetryTimer(job) {
+  if (job.networkRetryTimer) {
+    clearTimeout(job.networkRetryTimer);
+    job.networkRetryTimer = null;
+  }
 }
 
 function cleanupJobFiles(job) {
@@ -143,14 +190,72 @@ async function refreshJobDiskUsage(job) {
   job.serverDiskBytes = await getDirectorySizeBytes(job.tempDir);
 }
 
+function resumeTorrentInternals(job) {
+  if (!job.torrent) return;
+  job.client?.throttleDownload(-1);
+  job.torrent.resume();
+  if (job.targetFile) {
+    job.targetFile.select();
+  }
+  // Nudge trackers/DHT immediately so peer downloads restart in ~1-2s
+  try {
+    job.torrent.discovery?.tracker?.update?.();
+    job.torrent.discovery?.dhtAnnounce?.();
+  } catch {
+    // Ignore optional discovery nudge errors
+  }
+}
+
+function pauseTorrentInternals(job) {
+  if (!job.torrent) return;
+  job.torrent.pause();
+  job.client?.throttleDownload(0);
+}
+
+function scheduleNetworkAutoResume(job, attempt = 1) {
+  clearNetworkRetryTimer(job);
+  if (job.cancelled || job.status !== 'paused' || job.pausedReason !== 'network') return;
+
+  const delayMs = Math.min(30_000, 10_000 + attempt * 3_000);
+  job.networkRetryTimer = setTimeout(async () => {
+    if (job.cancelled || job.status !== 'paused' || job.pausedReason !== 'network') return;
+
+    const online = await hasInternetConnectivity();
+    if (!online) {
+      if (attempt < 60) {
+        scheduleNetworkAutoResume(job, attempt + 1);
+      }
+      return;
+    }
+
+    job.paused = false;
+    job.pausedReason = null;
+    const stage = job.pausedStage;
+    job.pausedStage = null;
+
+    if (stage === 'uploading') {
+      void executeDriveUpload(job);
+    } else if (job.torrent) {
+      resumeTorrentInternals(job);
+      job.status = job.targetFile ? 'downloading' : 'metadata';
+      job.stageMessage = `Network restored — resuming "${job.fileName}"...`;
+      job.updatedAt = Date.now();
+      syncKeepaliveTimer();
+    }
+  }, delayMs);
+}
+
 async function executeDriveUpload(job) {
   if (job.cancelled || job.paused) return;
 
+  clearNetworkRetryTimer(job);
   job.status = 'uploading';
   job.pausedStage = null;
+  job.pausedReason = null;
   job.stageMessage = `Uploading "${job.fileName}" to Google Drive...`;
   job.uploadAbortController = new AbortController();
   job.updatedAt = Date.now();
+  syncKeepaliveTimer();
   await refreshJobDiskUsage(job);
 
   try {
@@ -169,14 +274,28 @@ async function executeDriveUpload(job) {
       getSignal: () => job.uploadAbortController?.signal,
       onProgress: (uploadedBytes, totalBytes, uploadSpeed) => {
         job.uploadedBytes = uploadedBytes;
-        job.uploadProgress =
-          totalBytes > 0 ? Math.min(100, Math.round((uploadedBytes / totalBytes) * 1000) / 10) : 0;
+        // Cap at 99.9% until Google Drive returns final 200 OK confirmation
+        const rawPct = totalBytes > 0 ? Math.round((uploadedBytes / totalBytes) * 1000) / 10 : 0;
+        job.uploadProgress = Math.min(99.9, rawPct);
         job.uploadSpeed = uploadSpeed;
+        if (uploadedBytes >= totalBytes) {
+          job.stageMessage = `Finalizing "${job.fileName}" in Google Drive...`;
+        }
         job.updatedAt = Date.now();
       },
     });
 
-    if (!job.cancelled && !job.paused) {
+    if (job.cancelled) {
+      // If cancel raced with final chunk completion, remove the file from Google Drive
+      if (driveResult?.id) {
+        await deleteDriveFile(driveResult.id, job.accessToken);
+      }
+      cleanupJobFiles(job);
+      syncKeepaliveTimer();
+      return;
+    }
+
+    if (!job.paused) {
       job.status = 'completed';
       job.uploadProgress = 100;
       job.uploadSpeed = 0;
@@ -184,37 +303,94 @@ async function executeDriveUpload(job) {
       job.stageMessage = `"${job.fileName}" is now in your Google Drive library!`;
       job.updatedAt = Date.now();
       cleanupJobFiles(job);
+      syncKeepaliveTimer();
     }
   } catch (err) {
+    if (err instanceof UploadCancelledError || job.cancelled) {
+      await abortDriveUploadSession(job.uploadUrl, job.accessToken);
+      job.uploadUrl = null;
+      cleanupJobFiles(job);
+      syncKeepaliveTimer();
+      return;
+    }
+
     if (err instanceof UploadPausedError || job.paused) {
       job.status = 'paused';
       job.pausedStage = 'uploading';
+      job.pausedReason = job.pausedReason || 'user';
       job.uploadSpeed = 0;
-      job.stageMessage = `Upload paused at ${job.uploadProgress}%. Ready to resume anytime.`;
+      job.stageMessage = `Upload paused at ${job.uploadProgress}%. Ready to resume.`;
       job.updatedAt = Date.now();
+      syncKeepaliveTimer();
       return;
     }
-    if (err instanceof UploadCancelledError || job.cancelled) {
-      cleanupJobFiles(job);
+
+    if (err instanceof UploadAuthError) {
+      // Keep temp file & uploadUrl intact so reopening NanduRulz resumes without re-downloading
+      job.paused = true;
+      job.status = 'paused';
+      job.pausedStage = 'uploading';
+      job.pausedReason = 'auth';
+      job.uploadSpeed = 0;
+      job.stageMessage = 'Google login token expired — open NanduRulz to auto-resume (saved on server).';
+      job.updatedAt = Date.now();
+      syncKeepaliveTimer();
       return;
     }
+
+    if (err instanceof UploadNetworkError) {
+      // Auto-pause on network error and auto-resume once network returns (no data lost!)
+      job.paused = true;
+      job.status = 'paused';
+      job.pausedStage = 'uploading';
+      job.pausedReason = 'network';
+      job.uploadSpeed = 0;
+      job.stageMessage = `Network lost at ${job.uploadProgress}% — paused and waiting to auto-resume...`;
+      job.updatedAt = Date.now();
+      syncKeepaliveTimer();
+      scheduleNetworkAutoResume(job, 1);
+      return;
+    }
+
     job.status = 'error';
     job.uploadSpeed = 0;
     job.error = err instanceof Error ? err.message : String(err);
     job.stageMessage = 'Google Drive upload failed.';
     job.updatedAt = Date.now();
+    await abortDriveUploadSession(job.uploadUrl, job.accessToken);
+    job.uploadUrl = null;
     cleanupJobFiles(job);
+    syncKeepaliveTimer();
   } finally {
     job.uploadAbortController = null;
   }
 }
 
 async function runTorrentJob(job, torrentSource) {
-  const client = new WebTorrent();
+  const client = new WebTorrent({
+    maxConns: 120,
+    natUpnp: false,
+    natPmp: false,
+    lsd: false,
+    seedOutgoingConnections: false,
+  });
   job.client = client;
+  syncKeepaliveTimer();
 
   client.on('error', (err) => {
     if (job.cancelled || job.status === 'completed') return;
+    if (job.downloadedBytes > 0) {
+      job.paused = true;
+      job.status = 'paused';
+      job.pausedStage = 'downloading';
+      job.pausedReason = 'network';
+      job.downloadSpeed = 0;
+      job.stageMessage = 'Network issue — download paused and will auto-resume.';
+      job.updatedAt = Date.now();
+      syncKeepaliveTimer();
+      scheduleNetworkAutoResume(job, 1);
+      return;
+    }
     job.status = 'error';
     job.downloadSpeed = 0;
     job.error = err instanceof Error ? err.message : String(err);
@@ -222,10 +398,13 @@ async function runTorrentJob(job, torrentSource) {
     job.updatedAt = Date.now();
     destroyClientSafely(job);
     cleanupJobFiles(job);
+    syncKeepaliveTimer();
   });
 
   const torrent = client.add(torrentSource, { path: job.tempDir });
   job.torrent = torrent;
+
+  let stallZeroTicks = 0;
 
   const updateProgressFromTorrent = async (targetFile) => {
     if (job.cancelled) return;
@@ -245,10 +424,45 @@ async function runTorrentJob(job, torrentSource) {
     job.numPeers = torrent.numPeers || 0;
     await refreshJobDiskUsage(job);
     job.updatedAt = Date.now();
+
+    // Detect network loss mid-torrent (speed=0 & peers=0 for 12s -> check DNS)
+    if (job.status === 'downloading' && job.downloadSpeed === 0 && job.numPeers === 0 && pct < 100) {
+      stallZeroTicks++;
+      if (stallZeroTicks >= 12) {
+        stallZeroTicks = 0;
+        const online = await hasInternetConnectivity();
+        if (!online) {
+          job.paused = true;
+          job.status = 'paused';
+          job.pausedStage = 'downloading';
+          job.pausedReason = 'network';
+          job.downloadSpeed = 0;
+          pauseTorrentInternals(job);
+          job.stageMessage = `Network lost at ${job.downloadProgress}% — paused and waiting to auto-resume...`;
+          job.updatedAt = Date.now();
+          syncKeepaliveTimer();
+          scheduleNetworkAutoResume(job, 1);
+        }
+      }
+    } else {
+      stallZeroTicks = 0;
+    }
   };
 
   torrent.on('error', (err) => {
     if (job.cancelled || job.status === 'completed') return;
+    if (job.downloadedBytes > 0) {
+      job.paused = true;
+      job.status = 'paused';
+      job.pausedStage = 'downloading';
+      job.pausedReason = 'network';
+      job.downloadSpeed = 0;
+      job.stageMessage = 'Torrent connection interrupted — paused and waiting to auto-resume...';
+      job.updatedAt = Date.now();
+      syncKeepaliveTimer();
+      scheduleNetworkAutoResume(job, 1);
+      return;
+    }
     job.status = 'error';
     job.downloadSpeed = 0;
     job.error = err instanceof Error ? err.message : String(err);
@@ -256,6 +470,7 @@ async function runTorrentJob(job, torrentSource) {
     job.updatedAt = Date.now();
     destroyClientSafely(job);
     cleanupJobFiles(job);
+    syncKeepaliveTimer();
   });
 
   torrent.on('metadata', () => {
@@ -269,10 +484,10 @@ async function runTorrentJob(job, torrentSource) {
       job.updatedAt = Date.now();
       destroyClientSafely(job);
       cleanupJobFiles(job);
+      syncKeepaliveTimer();
       return;
     }
 
-    // Deselect everything else so Render disk and bandwidth are used only for the movie file
     if (torrent.pieces && torrent.pieces.length > 0) {
       torrent.deselect(0, torrent.pieces.length - 1);
     }
@@ -291,7 +506,7 @@ async function runTorrentJob(job, torrentSource) {
     job.totalBytes = targetFile.length;
 
     if (job.paused) {
-      torrent.pause();
+      pauseTorrentInternals(job);
       job.status = 'paused';
       job.pausedStage = 'downloading';
       job.downloadSpeed = 0;
@@ -302,6 +517,7 @@ async function runTorrentJob(job, torrentSource) {
       job.stageMessage = `Downloading "${desiredName}" from peers...`;
     }
     job.updatedAt = Date.now();
+    syncKeepaliveTimer();
 
     let uploadStarted = false;
 
@@ -314,7 +530,6 @@ async function runTorrentJob(job, torrentSource) {
       job.downloadProgress = 100;
       job.downloadSpeed = 0;
 
-      // Stop seeding/torrent engine while keeping the downloaded file on disk
       if (job.progressTimer) {
         clearInterval(job.progressTimer);
         job.progressTimer = null;
@@ -363,6 +578,7 @@ app.get('/health', async (_req, res) => {
 });
 
 app.get('/api/jobs', requireSecret, async (_req, res) => {
+  trimOldJobs();
   const list = Array.from(jobs.values()).sort((a, b) => b.createdAt - a.createdAt);
   await Promise.all(list.map((j) => refreshJobDiskUsage(j)));
   const totalServerDiskBytes = await getDirectorySizeBytes(TEMP_ROOT);
@@ -393,7 +609,16 @@ app.post('/api/jobs/:id/token', requireSecret, (req, res) => {
   }
   job.accessToken = accessToken.trim();
   job.updatedAt = Date.now();
-  return res.json({ ok: true });
+
+  // If upload had paused waiting for fresh Google token, resume immediately!
+  if (job.status === 'paused' && job.pausedReason === 'auth' && job.pausedStage === 'uploading') {
+    job.paused = false;
+    job.pausedReason = null;
+    job.pausedStage = null;
+    void executeDriveUpload(job);
+  }
+
+  return res.json({ ok: true, job: sanitizeJob(job) });
 });
 
 app.post('/api/jobs/:id/pause', requireSecret, async (req, res) => {
@@ -406,36 +631,34 @@ app.post('/api/jobs/:id/pause', requireSecret, async (req, res) => {
     return res.status(400).json({ error: `Cannot pause a ${job.status} job.` });
   }
 
+  clearNetworkRetryTimer(job);
+
   if (job.status === 'paused') {
+    job.pausedReason = 'user';
     await refreshJobDiskUsage(job);
     return res.json({ job: sanitizeJob(job) });
   }
 
   job.paused = true;
+  job.pausedReason = 'user';
 
   if (job.status === 'uploading') {
     job.pausedStage = 'uploading';
     job.uploadSpeed = 0;
-    job.stageMessage = `Pausing upload at ${job.uploadProgress}%...`;
+    job.stageMessage = `Upload paused at ${job.uploadProgress}%.`;
     job.uploadAbortController?.abort();
     job.status = 'paused';
   } else {
     job.pausedStage = 'downloading';
     job.downloadSpeed = 0;
-    if (job.torrent) {
-      job.torrent.pause();
-      if (job.torrent.pieces && job.torrent.pieces.length > 0) {
-        job.torrent.deselect(0, job.torrent.pieces.length - 1);
-      }
-      if (job.targetFile) {
-        job.targetFile.deselect();
-      }
-    }
+    // Keep piece selections & wires intact via throttleDownload(0) so resume is nearly instant
+    pauseTorrentInternals(job);
     job.status = 'paused';
     job.stageMessage = `Download paused at ${job.downloadProgress}%.`;
   }
 
   job.updatedAt = Date.now();
+  syncKeepaliveTimer();
   await refreshJobDiskUsage(job);
   return res.json({ job: sanitizeJob(job) });
 });
@@ -455,7 +678,9 @@ app.post('/api/jobs/:id/resume', requireSecret, async (req, res) => {
     job.accessToken = req.body.accessToken.trim();
   }
 
+  clearNetworkRetryTimer(job);
   job.paused = false;
+  job.pausedReason = null;
 
   if (job.pausedStage === 'uploading') {
     job.pausedStage = null;
@@ -463,10 +688,7 @@ app.post('/api/jobs/:id/resume', requireSecret, async (req, res) => {
   } else {
     job.pausedStage = null;
     if (job.torrent) {
-      job.torrent.resume();
-      if (job.targetFile) {
-        job.targetFile.select();
-      }
+      resumeTorrentInternals(job);
       job.status = job.targetFile ? 'downloading' : 'metadata';
       job.stageMessage = job.targetFile
         ? `Resuming "${job.fileName}"...`
@@ -477,6 +699,7 @@ app.post('/api/jobs/:id/resume', requireSecret, async (req, res) => {
   }
 
   job.updatedAt = Date.now();
+  syncKeepaliveTimer();
   await refreshJobDiskUsage(job);
   return res.json({ job: sanitizeJob(job) });
 });
@@ -511,6 +734,7 @@ app.post('/api/jobs', requireSecret, (req, res) => {
     status: 'metadata',
     paused: false,
     pausedStage: null,
+    pausedReason: null,
     stageMessage: 'Connecting to torrent peers & fetching metadata...',
     fileName: customTitle ? String(customTitle).trim() : 'Fetching torrent info...',
     customTitle: typeof customTitle === 'string' ? customTitle.trim() : '',
@@ -520,6 +744,7 @@ app.post('/api/jobs', requireSecret, (req, res) => {
     localFilePath: null,
     uploadUrl: null,
     uploadAbortController: null,
+    networkRetryTimer: null,
     totalBytes: 0,
     downloadedBytes: 0,
     downloadProgress: 0,
@@ -548,25 +773,42 @@ app.post('/api/jobs', requireSecret, (req, res) => {
   return res.status(202).json({ job: sanitizeJob(job) });
 });
 
-app.delete('/api/jobs/:id', requireSecret, (req, res) => {
+app.delete('/api/jobs/:id', requireSecret, async (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job) {
     return res.status(404).json({ error: 'Job not found.' });
   }
 
+  clearNetworkRetryTimer(job);
   job.cancelled = true;
   job.paused = false;
   job.pausedStage = null;
+  job.pausedReason = null;
   job.downloadSpeed = 0;
   job.uploadSpeed = 0;
-  if (!['completed', 'error'].includes(job.status)) {
-    job.status = 'cancelled';
-    job.stageMessage = 'Upload cancelled by user.';
-  }
+  job.status = 'cancelled';
+  job.stageMessage = 'Cancelled — cleaning server temp & Google Drive partial session...';
   job.updatedAt = Date.now();
+
   job.uploadAbortController?.abort();
   destroyClientSafely(job);
+
+  // Abort pending Google Drive resumable upload session and delete file if it just finished
+  const uploadUrlToAbort = job.uploadUrl;
+  const driveIdToDelete = job.driveFileId;
+  job.uploadUrl = null;
+  job.driveFileId = null;
+
+  await abortDriveUploadSession(uploadUrlToAbort, job.accessToken);
+  if (driveIdToDelete) {
+    await deleteDriveFile(driveIdToDelete, job.accessToken);
+  }
+
   cleanupJobFiles(job);
+  syncKeepaliveTimer();
+
+  job.stageMessage = 'Cancelled — all temporary & partial Drive data removed.';
+  job.updatedAt = Date.now();
 
   return res.json({ job: sanitizeJob(job) });
 });

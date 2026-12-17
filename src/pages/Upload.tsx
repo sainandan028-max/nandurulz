@@ -17,9 +17,15 @@ import {
   resumeTorrentJob,
   cancelTorrentJob,
   updateJobAccessToken,
-  uploadLocalFileToDrive,
+  getTransferHistory,
+  recordTransferHistory,
+  clearTransferHistory,
+  DirectResumableUploader,
+  type DirectUploadState,
+  type TransferHistoryItem,
   formatBytes,
   formatSpeed,
+  formatEta,
   type UploadJob,
 } from '../services/uploadBridge';
 
@@ -30,6 +36,7 @@ const UploadPage: React.FC = () => {
   const { accessToken, hasUploadAccess, loginForUpload } = useAuth();
 
   const [activeTab, setActiveTab] = useState<UploadTab>('torrent');
+  const [isOnline, setIsOnline] = useState<boolean>(() => navigator.onLine);
 
   // Render bridge state
   const [bridgeUrl, setBridgeUrl] = useState<string>(getSavedBridgeUrl);
@@ -46,36 +53,73 @@ const UploadPage: React.FC = () => {
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Jobs list
+  // Jobs list (active only) & persistent history
   const [jobs, setJobs] = useState<UploadJob[]>([]);
+  const [history, setHistory] = useState<TransferHistoryItem[]>(getTransferHistory);
+  const [justCompletedTitle, setJustCompletedTitle] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const recordedIdsRef = useRef<Set<string>>(new Set());
 
-  // Direct file upload state
+  // Direct resumable file upload state
   const [selectedVideo, setSelectedVideo] = useState<File | null>(null);
   const [directTitle, setDirectTitle] = useState<string>('');
-  const [directProgress, setDirectProgress] = useState<number>(0);
-  const [directLoadedBytes, setDirectLoadedBytes] = useState<number>(0);
-  const [directUploadSpeed, setDirectUploadSpeed] = useState<number>(0);
-  const [directUploading, setDirectUploading] = useState<boolean>(false);
-  const [directMessage, setDirectMessage] = useState<string | null>(null);
-  const [directError, setDirectError] = useState<string | null>(null);
-  const directAbortRef = useRef<AbortController | null>(null);
+  const [directState, setDirectState] = useState<DirectUploadState>({
+    status: 'idle',
+    pausedReason: null,
+    loadedBytes: 0,
+    totalBytes: 0,
+    progress: 0,
+    speed: 0,
+    message: '',
+    error: null,
+    driveFileId: null,
+  });
+  const directUploaderRef = useRef<DirectResumableUploader | null>(null);
 
   const hasLiveJobs = jobs.some(isJobInProgress);
+  const activeJobs = jobs.filter(isJobInProgress);
 
-  const refreshQueueFromServer = useCallback(
-    async (url: string, secret: string) => {
-      const data = await listTorrentJobs(url, secret);
-      setJobs(data.jobs);
-      setTotalServerDiskBytes(data.totalServerDiskBytes);
-      setActiveUploadFlag(data.jobs.some(isJobInProgress));
-      if (data.jobs.some((j) => j.status === 'completed')) {
-        clearCatalogCache();
+  const syncHistoryFromJobs = useCallback((fetched: UploadJob[]) => {
+    let updatedHistory: TransferHistoryItem[] | null = null;
+    for (const j of fetched) {
+      if (['completed', 'cancelled', 'error'].includes(j.status) && !recordedIdsRef.current.has(j.id)) {
+        recordedIdsRef.current.add(j.id);
+        updatedHistory = recordTransferHistory({
+          id: j.id,
+          fileName: j.fileName,
+          status: j.status as 'completed' | 'cancelled' | 'error',
+          totalBytes: j.totalBytes,
+          driveFileId: j.driveFileId,
+          error: j.error,
+          source: 'render',
+          finishedAt: j.updatedAt || Date.now(),
+        });
+        if (j.status === 'completed') {
+          setJustCompletedTitle(j.fileName);
+          clearCatalogCache();
+        }
       }
-    },
-    []
-  );
+    }
+    if (updatedHistory) {
+      setHistory(updatedHistory);
+    }
+  }, []);
+
+  const refreshQueueFromServer = useCallback(async (url: string, secret: string) => {
+    const data = await listTorrentJobs(url, secret);
+    syncHistoryFromJobs(data.jobs);
+    const running = data.jobs.filter(isJobInProgress);
+    setJobs(running);
+    setTotalServerDiskBytes(data.totalServerDiskBytes);
+    setActiveUploadFlag(running.length > 0);
+  }, [syncHistoryFromJobs]);
+
+  useEffect(() => {
+    const onHistoryUpdate = () => setHistory(getTransferHistory());
+    window.addEventListener('transfer-history-updated', onHistoryUpdate);
+    return () => window.removeEventListener('transfer-history-updated', onHistoryUpdate);
+  }, []);
 
   const handleWakeAndConnect = useCallback(async () => {
     const cleanUrl = saveBridgeUrl(bridgeUrl);
@@ -110,6 +154,25 @@ const UploadPage: React.FC = () => {
     }
   }, [bridgeUrl, bridgeSecret, refreshQueueFromServer]);
 
+  // Monitor browser online/offline state and auto-sync when connection comes back
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      const saved = getSavedBridgeUrl();
+      if (saved) {
+        void refreshQueueFromServer(saved, getSavedBridgeSecret()).catch(() => {});
+      }
+    };
+    const onOffline = () => setIsOnline(false);
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [refreshQueueFromServer]);
+
   // Restore queue automatically on mount when returning from Home/other pages
   useEffect(() => {
     const saved = getSavedBridgeUrl();
@@ -135,6 +198,7 @@ const UploadPage: React.FC = () => {
     }
 
     const poll = async () => {
+      if (!navigator.onLine) return;
       try {
         await refreshQueueFromServer(bridgeUrl, bridgeSecret);
       } catch {
@@ -153,12 +217,16 @@ const UploadPage: React.FC = () => {
     };
   }, [hasLiveJobs, bridgeUrl, bridgeSecret, refreshQueueFromServer]);
 
-  // Keep running Render jobs synced whenever Google OAuth token silently refreshes
+  // Keep running/auth-paused Render jobs synced whenever Google OAuth token silently refreshes
   useEffect(() => {
     if (!accessToken || !hasUploadAccess || !bridgeUrl) return;
     const active = jobs.filter(isJobInProgress);
     for (const job of active) {
-      void updateJobAccessToken(bridgeUrl, job.id, accessToken, bridgeSecret);
+      void updateJobAccessToken(bridgeUrl, job.id, accessToken, bridgeSecret).then((updated) => {
+        if (updated) {
+          setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+        }
+      });
     }
   }, [accessToken, hasUploadAccess, bridgeUrl, bridgeSecret, jobs]);
 
@@ -175,12 +243,12 @@ const UploadPage: React.FC = () => {
     reader.readAsDataURL(file);
   };
 
-  const ensureDriveUploadToken = async (): Promise<string | null> => {
+  const ensureDriveUploadToken = useCallback(async (): Promise<string | null> => {
     if (hasUploadAccess && accessToken) {
       return accessToken;
     }
     return await loginForUpload();
-  };
+  }, [hasUploadAccess, accessToken, loginForUpload]);
 
   const handleTorrentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -258,69 +326,80 @@ const UploadPage: React.FC = () => {
   const handleCancelJob = async (jobId: string) => {
     setBusyJobId(jobId);
     setFormError(null);
+    const target = jobs.find((j) => j.id === jobId);
     try {
       const updated = await cancelTorrentJob(bridgeUrl, jobId, bridgeSecret);
+      syncHistoryFromJobs([updated]);
+    } catch (err) {
+      // If Render returned 404 (already finished/restarted), still remove it cleanly
+      if (target) {
+        recordedIdsRef.current.add(target.id);
+        setHistory(
+          recordTransferHistory({
+            id: target.id,
+            fileName: target.fileName,
+            status: 'cancelled',
+            totalBytes: target.totalBytes,
+            driveFileId: null,
+            error: null,
+            source: 'render',
+            finishedAt: Date.now(),
+          })
+        );
+      } else {
+        setFormError(err instanceof Error ? err.message : 'Could not cancel job.');
+      }
+    } finally {
       setJobs((prev) => {
-        const next = prev.map((j) => (j.id === updated.id ? updated : j));
+        const next = prev.filter((j) => j.id !== jobId);
         setActiveUploadFlag(next.some(isJobInProgress));
         return next;
       });
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Could not cancel job.');
-    } finally {
       setBusyJobId(null);
     }
   };
 
   const handleDirectUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    setDirectError(null);
-    setDirectMessage(null);
-
     if (!selectedVideo) {
-      setDirectError('Please choose a video file first.');
+      setDirectState((prev) => ({ ...prev, error: 'Please choose a video file first.' }));
       return;
     }
 
-    const abortController = new AbortController();
-    directAbortRef.current = abortController;
+    const fileRef = selectedVideo;
+    const targetName = directTitle.trim() || fileRef.name;
+    const directJobId = `direct-${Date.now()}`;
 
-    setDirectUploading(true);
-    setDirectProgress(0);
-    setDirectLoadedBytes(0);
-    setDirectUploadSpeed(0);
-    try {
-      const token = await ensureDriveUploadToken();
-      if (!token) {
-        setDirectUploading(false);
-        return;
-      }
-
-      const uploaded = await uploadLocalFileToDrive({
-        file: selectedVideo,
-        fileName: directTitle.trim() || selectedVideo.name,
-        folderId: appConfig.driveFolderId,
-        accessToken: token,
-        signal: abortController.signal,
-        onProgress: (loaded, total, speed) => {
-          setDirectLoadedBytes(loaded);
-          setDirectUploadSpeed(speed);
-          setDirectProgress(total > 0 ? Math.round((loaded / total) * 100) : 0);
-        },
-      });
-
-      clearCatalogCache();
-      setDirectProgress(100);
-      setDirectUploadSpeed(0);
-      setDirectMessage(`"${uploaded.name}" uploaded to Google Drive!`);
-      setSelectedVideo(null);
-      setDirectTitle('');
-    } catch (err) {
-      setDirectError(err instanceof Error ? err.message : 'Upload failed.');
-    } finally {
-      directAbortRef.current = null;
-      setDirectUploading(false);
-    }
+    const uploader = new DirectResumableUploader({
+      file: fileRef,
+      fileName: targetName,
+      folderId: appConfig.driveFolderId,
+      getAccessToken: ensureDriveUploadToken,
+      onStateChange: (next) => {
+        setDirectState(next);
+        if (next.status === 'completed' || next.status === 'cancelled' || next.status === 'error') {
+          setHistory(
+            recordTransferHistory({
+              id: directJobId,
+              fileName: targetName,
+              status: next.status,
+              totalBytes: fileRef.size,
+              driveFileId: next.driveFileId,
+              error: next.error,
+              source: 'direct',
+              finishedAt: Date.now(),
+            })
+          );
+        }
+        if (next.status === 'completed') {
+          clearCatalogCache();
+          setSelectedVideo(null);
+          setDirectTitle('');
+        }
+      },
+    });
+    directUploaderRef.current = uploader;
+    await uploader.start();
   };
 
   return (
@@ -336,11 +415,20 @@ const UploadPage: React.FC = () => {
         </button>
         <h1 className="admin-title">Upload Movies to Drive</h1>
         <p className="admin-subtitle">
-          Paste a magnet link — Render downloads from torrent peers in the cloud and streams directly to Google Drive.
+          Magnet uploads run on your Render server even if you close Chrome; local file uploads run directly from this browser.
         </p>
       </header>
 
       <main className="admin-content">
+        {!isOnline && (
+          <div className="admin-notice" style={{ borderColor: 'var(--warning)' }}>
+            <h3 style={{ color: 'var(--warning)' }}>📡 Your device is offline</h3>
+            <p>
+              Render keeps downloading your queued magnet links in the cloud. Any direct file uploads on this device are paused and will auto-resume as soon as internet returns.
+            </p>
+          </div>
+        )}
+
         {/* Google Drive Upload Permission Banner */}
         <div className="admin-notice" style={{ borderColor: hasUploadAccess ? 'var(--success)' : 'var(--accent-primary)' }}>
           <h3 style={{ color: hasUploadAccess ? 'var(--success)' : 'var(--accent-primary)' }}>
@@ -488,22 +576,39 @@ const UploadPage: React.FC = () => {
                   {submitting ? 'Starting Transfer...' : '⬇ Download & Save to Google Drive'}
                 </button>
                 <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                  Runs in the background while you browse NanduRulz; you can pause or cancel anytime.
+                  Continues in the cloud on Render even if you switch tabs or close Chrome; pause/cancel anytime.
                 </span>
               </div>
             </form>
 
-            {/* Jobs List */}
-            {jobs.length > 0 && (
+            {justCompletedTitle && (
+              <div className="admin-notice" style={{ borderColor: 'var(--success)' }}>
+                <h3 style={{ color: 'var(--success)' }}>✓ Upload Complete</h3>
+                <p>
+                  <strong>{justCompletedTitle}</strong> has been saved to Google Drive and added to your Transfer History below.
+                </p>
+                <div style={{ marginTop: '10px', display: 'flex', gap: '10px' }}>
+                  <button type="button" className="btn-primary btn-small" onClick={() => navigate('/')}>
+                    View in Library →
+                  </button>
+                  <button type="button" className="btn-secondary btn-small" onClick={() => setJustCompletedTitle(null)}>
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Active Transfers (running or paused only) */}
+            {activeJobs.length > 0 && (
               <div className="generated-section">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                  <h3>Transfer Queue</h3>
+                  <h3>Active Transfers</h3>
                   <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
                     Total saved on Render server: <strong>{formatBytes(totalServerDiskBytes)}</strong>
                   </span>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginTop: '12px' }}>
-                  {jobs.map((job) => {
+                  {activeJobs.map((job) => {
                     const isActive = isJobInProgress(job);
                     const isPaused = job.status === 'paused';
                     const isUploadingStage =
@@ -608,7 +713,7 @@ const UploadPage: React.FC = () => {
                                 {formatBytes(job.totalBytes)})
                               </span>
                               <span>
-                                Speed: {formatSpeed(job.downloadSpeed)} • {job.numPeers} peer{job.numPeers === 1 ? '' : 's'} • Saved on server: {formatBytes(job.serverDiskBytes)}
+                                Speed: {formatSpeed(job.downloadSpeed)} • {formatEta(Math.max(0, job.totalBytes - job.downloadedBytes), job.downloadSpeed)} • {job.numPeers} peer{job.numPeers === 1 ? '' : 's'} • Saved on server: {formatBytes(job.serverDiskBytes)}
                               </span>
                             </>
                           )}
@@ -619,14 +724,20 @@ const UploadPage: React.FC = () => {
                                 {formatBytes(job.totalBytes)})
                               </span>
                               <span>
-                                Upload Speed: {formatSpeed(job.uploadSpeed)} • Saved on server: {formatBytes(job.serverDiskBytes)}
+                                Upload Speed: {formatSpeed(job.uploadSpeed)} • {formatEta(Math.max(0, job.totalBytes - job.uploadedBytes), job.uploadSpeed)} • Saved on server: {formatBytes(job.serverDiskBytes)}
                               </span>
                             </>
                           )}
                           {job.status === 'paused' && (
                             <>
                               <span style={{ color: 'var(--warning)' }}>
-                                ⏸ Paused ({job.pausedStage === 'uploading' ? `Drive upload ${job.uploadProgress}%` : `Torrent ${job.downloadProgress}%`})
+                                ⏸ Paused
+                                {job.pausedReason === 'network'
+                                  ? ' (network lost — auto-resuming)'
+                                  : job.pausedReason === 'auth'
+                                  ? ' (re-authenticating Google Drive)'
+                                  : ''}{' '}
+                                ({job.pausedStage === 'uploading' ? `Drive upload ${job.uploadProgress}%` : `Torrent ${job.downloadProgress}%`})
                               </span>
                               <span>Saved on server: {formatBytes(job.serverDiskBytes)}</span>
                             </>
@@ -640,7 +751,7 @@ const UploadPage: React.FC = () => {
                             </span>
                           )}
                           {job.status === 'cancelled' && (
-                            <span>Cancelled • Server temp cleaned (0 B)</span>
+                            <span>Cancelled • All server temp & Drive partial data removed (0 B)</span>
                           )}
                           {job.status === 'error' && (
                             <span style={{ color: 'var(--error)' }}>Error: {job.error}</span>
@@ -654,7 +765,7 @@ const UploadPage: React.FC = () => {
             )}
           </>
         ) : (
-          /* Direct Local File Upload Tab */
+          /* Direct Local File Upload Tab (chunked, pausable, auto-resumes on network recovery, clean cancel) */
           <form className="admin-form" onSubmit={handleDirectUpload}>
             <div className="form-group">
               <label htmlFor="direct-video-file">Select Video File (.mp4, .mkv, .mov, .webm)</label>
@@ -662,6 +773,7 @@ const UploadPage: React.FC = () => {
                 id="direct-video-file"
                 type="file"
                 accept="video/*,.mkv,.mp4,.avi,.mov,.webm"
+                disabled={directState.status === 'uploading' || directState.status === 'paused'}
                 onChange={(e) => {
                   const file = e.target.files?.[0] || null;
                   setSelectedVideo(file);
@@ -683,12 +795,13 @@ const UploadPage: React.FC = () => {
                 id="direct-title"
                 type="text"
                 placeholder="Movie Name (2025).mp4"
+                disabled={directState.status === 'uploading' || directState.status === 'paused'}
                 value={directTitle}
                 onChange={(e) => setDirectTitle(e.target.value)}
               />
             </div>
 
-            {directUploading && selectedVideo && (
+            {(directState.status === 'uploading' || directState.status === 'paused') && (
               <div style={{ marginBottom: '14px' }}>
                 <div
                   style={{
@@ -700,26 +813,50 @@ const UploadPage: React.FC = () => {
                 >
                   <div
                     style={{
-                      width: `${directProgress}%`,
+                      width: `${directState.progress}%`,
                       height: '100%',
-                      background: 'var(--accent-gradient)',
+                      background:
+                        directState.status === 'paused' ? 'var(--warning)' : 'var(--accent-gradient)',
                       transition: 'width 200ms ease',
                     }}
                   />
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--text-secondary)', marginTop: '6px' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    fontSize: '13px',
+                    color: 'var(--text-secondary)',
+                    marginTop: '6px',
+                    flexWrap: 'wrap',
+                    gap: '8px',
+                  }}
+                >
                   <span>
-                    Uploading to Google Drive: {directProgress}% ({formatBytes(directLoadedBytes)} / {formatBytes(selectedVideo.size)})
+                    {directState.status === 'paused' ? '⏸ Paused: ' : 'Uploading to Google Drive: '}
+                    {directState.progress}% ({formatBytes(directState.loadedBytes)} /{' '}
+                    {formatBytes(directState.totalBytes)})
                   </span>
-                  <span>Speed: {formatSpeed(directUploadSpeed)}</span>
+                  <span>
+                    {directState.status === 'paused'
+                      ? directState.message
+                      : `Speed: ${formatSpeed(directState.speed)} • ${formatEta(
+                          Math.max(0, directState.totalBytes - directState.loadedBytes),
+                          directState.speed
+                        )}`}
+                  </span>
                 </div>
               </div>
             )}
 
-            {directError && <p className="validation-status invalid" style={{ marginBottom: '12px' }}>{directError}</p>}
-            {directMessage && (
+            {directState.error && (
+              <p className="validation-status invalid" style={{ marginBottom: '12px' }}>
+                {directState.error}
+              </p>
+            )}
+            {directState.status === 'completed' && (
               <div style={{ marginBottom: '12px' }}>
-                <p className="validation-status valid">{directMessage}</p>
+                <p className="validation-status valid">{directState.message}</p>
                 <button
                   type="button"
                   className="btn-secondary btn-small"
@@ -730,23 +867,113 @@ const UploadPage: React.FC = () => {
                 </button>
               </div>
             )}
+            {directState.status === 'cancelled' && (
+              <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginBottom: '12px' }}>
+                {directState.message}
+              </p>
+            )}
 
             <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-              <button type="submit" className="btn-primary" disabled={directUploading || !selectedVideo}>
-                {directUploading ? `Uploading (${directProgress}%)...` : '⬆ Upload File to Google Drive'}
-              </button>
-              {directUploading && (
+              {directState.status !== 'uploading' && directState.status !== 'paused' && (
+                <button type="submit" className="btn-primary" disabled={!selectedVideo}>
+                  ⬆ Upload File to Google Drive
+                </button>
+              )}
+              {directState.status === 'uploading' && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => directUploaderRef.current?.pause('user')}
+                >
+                  ⏸ Pause
+                </button>
+              )}
+              {directState.status === 'paused' && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => void directUploaderRef.current?.resume()}
+                >
+                  ▶ Resume
+                </button>
+              )}
+              {(directState.status === 'uploading' || directState.status === 'paused') && (
                 <button
                   type="button"
                   className="btn-secondary"
                   style={{ color: 'var(--error)' }}
-                  onClick={() => directAbortRef.current?.abort()}
+                  onClick={() => void directUploaderRef.current?.cancel()}
                 >
-                  ✕ Cancel
+                  ✕ Cancel & Discard
                 </button>
               )}
             </div>
+            <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '10px' }}>
+              Note: Direct local file uploads read from your device, so keep this browser tab open until complete (auto-pauses on network drops and deletes any partial session on Cancel).
+            </p>
           </form>
+        )}
+
+        {/* Persistent Transfer History (stored locally across Render sleeps & reloads) */}
+        {history.length > 0 && (
+          <div className="generated-section" style={{ marginTop: '24px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <h3>Transfer History</h3>
+              <button
+                type="button"
+                className="btn-secondary btn-small"
+                onClick={() => {
+                  clearTransferHistory();
+                  setHistory([]);
+                }}
+              >
+                Clear History
+              </button>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
+              {history.map((item) => (
+                <div
+                  key={item.id}
+                  style={{
+                    background: 'var(--bg-surface)',
+                    padding: '12px 14px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-card)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '12px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: '15px' }}>{item.fileName}</div>
+                    <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                      {item.status === 'completed' ? (
+                        <span style={{ color: 'var(--success)' }}>✓ Saved to Google Drive</span>
+                      ) : item.status === 'cancelled' ? (
+                        <span>Cancelled</span>
+                      ) : (
+                        <span style={{ color: 'var(--error)' }}>Failed: {item.error || 'Unknown error'}</span>
+                      )}
+                      {item.totalBytes > 0 ? ` • ${formatBytes(item.totalBytes)}` : ''}
+                      {` • ${item.source === 'render' ? 'Render' : 'Direct'}`}
+                      {` • ${new Date(item.finishedAt).toLocaleString()}`}
+                    </div>
+                  </div>
+                  {item.status === 'completed' && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-small"
+                      onClick={() => navigate('/')}
+                    >
+                      View in Library →
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
         )}
       </main>
     </div>

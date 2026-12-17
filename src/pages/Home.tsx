@@ -53,14 +53,22 @@ const Home: React.FC = () => {
     fetchMovies();
   }, [fetchMovies]);
 
-  // Auto-refresh when TMDB posters are fetched in the background
+  // Auto-refresh when TMDB posters are fetched in the background or a background upload completes
   useEffect(() => {
     const handlePostersUpdated = () => {
       loadMovies().then(data => setMovies(data));
     };
+    const handleLibraryRefresh = () => {
+      clearCatalogCache();
+      fetchMovies(true);
+    };
     window.addEventListener('posters-updated', handlePostersUpdated);
-    return () => window.removeEventListener('posters-updated', handlePostersUpdated);
-  }, []);
+    window.addEventListener('library-refresh-needed', handleLibraryRefresh);
+    return () => {
+      window.removeEventListener('posters-updated', handlePostersUpdated);
+      window.removeEventListener('library-refresh-needed', handleLibraryRefresh);
+    };
+  }, [fetchMovies]);
 
   const handleRefresh = () => {
     clearCatalogCache();

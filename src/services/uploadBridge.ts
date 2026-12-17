@@ -4,6 +4,7 @@ export interface UploadJob {
   id: string;
   status: 'metadata' | 'downloading' | 'uploading' | 'paused' | 'completed' | 'error' | 'cancelled';
   pausedStage: 'downloading' | 'uploading' | null;
+  pausedReason?: 'user' | 'network' | 'auth' | null;
   stageMessage: string;
   fileName: string;
   totalBytes: number;
@@ -37,6 +38,49 @@ export interface JobsListResponse {
 const BRIDGE_URL_KEY = 'nandurules_uploadBridgeUrl';
 const BRIDGE_SECRET_KEY = 'nandurules_uploadBridgeSecret';
 const ACTIVE_UPLOAD_FLAG_KEY = 'nandurules_hasActiveUpload';
+const TRANSFER_HISTORY_KEY = 'nandurules_transferHistory';
+const MAX_HISTORY_ITEMS = 30;
+const DIRECT_CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB chunks for browser resumable upload
+
+export interface TransferHistoryItem {
+  id: string;
+  fileName: string;
+  status: 'completed' | 'cancelled' | 'error';
+  totalBytes: number;
+  driveFileId: string | null;
+  error: string | null;
+  source: 'render' | 'direct';
+  finishedAt: number;
+}
+
+export function getTransferHistory(): TransferHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(TRANSFER_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordTransferHistory(item: TransferHistoryItem): TransferHistoryItem[] {
+  const existing = getTransferHistory();
+  const filtered = existing.filter((x) => x.id !== item.id);
+  const next = [item, ...filtered].slice(0, MAX_HISTORY_ITEMS);
+  try {
+    localStorage.setItem(TRANSFER_HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  window.dispatchEvent(new CustomEvent('transfer-history-updated'));
+  return next;
+}
+
+export function clearTransferHistory(): void {
+  localStorage.removeItem(TRANSFER_HISTORY_KEY);
+  window.dispatchEvent(new CustomEvent('transfer-history-updated'));
+}
 
 export function getSavedBridgeUrl(): string {
   return (localStorage.getItem(BRIDGE_URL_KEY) || appConfig.uploadBridgeUrl || '').trim();
@@ -249,112 +293,414 @@ export async function updateJobAccessToken(
   jobId: string,
   accessToken: string,
   secret?: string
-): Promise<void> {
+): Promise<UploadJob | null> {
   const url = baseUrl.trim().replace(/\/+$/, '');
-  await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}/token`, {
-    method: 'POST',
-    headers: buildHeaders(secret),
-    body: JSON.stringify({ accessToken }),
-  }).catch(() => {});
+  try {
+    const res = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}/token`, {
+      method: 'POST',
+      headers: buildHeaders(secret),
+      body: JSON.stringify({ accessToken }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => ({}));
+    return (data.job as UploadJob) || null;
+  } catch {
+    return null;
+  }
+}
+
+export interface DirectUploadState {
+  status: 'idle' | 'uploading' | 'paused' | 'completed' | 'cancelled' | 'error';
+  pausedReason: 'user' | 'network' | null;
+  loadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  speed: number;
+  message: string;
+  error: string | null;
+  driveFileId: string | null;
 }
 
 /**
- * Direct browser-to-Google-Drive upload (no Render backend needed for local files).
- * Supports live speed calculation and cancellation via AbortSignal.
+ * Resumable chunked local-file uploader to Google Drive (no Render needed).
+ * Supports Pause, instant Resume, auto-pause/resume on network drop, and clean Drive session abort on Cancel.
  */
-export async function uploadLocalFileToDrive(params: {
-  file: File;
-  fileName?: string;
-  folderId: string;
-  accessToken: string;
-  signal?: AbortSignal;
-  onProgress?: (loaded: number, total: number, speedBytesPerSec: number) => void;
-}): Promise<{ id: string; name: string }> {
-  const { file, folderId, accessToken, signal, onProgress } = params;
-  const targetName = params.fileName?.trim() || file.name;
-  const mimeType = file.type || 'video/mp4';
+export class DirectResumableUploader {
+  private file: File;
+  private fileName: string;
+  private folderId: string;
+  private getAccessToken: () => Promise<string | null>;
+  private onStateChange: (state: DirectUploadState) => void;
 
-  const initRes = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name',
-    {
-      method: 'POST',
-      signal,
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Length': String(file.size),
-        'X-Upload-Content-Type': mimeType,
-      },
-      body: JSON.stringify({
-        name: targetName,
-        parents: [folderId],
-      }),
-    }
-  );
+  private uploadUrl: string | null = null;
+  private offset = 0;
+  private activeXhr: XMLHttpRequest | null = null;
+  private paused = false;
+  private cancelled = false;
+  private createdFileId: string | null = null;
+  private onlineListener: (() => void) | null = null;
+  private offlineListener: (() => void) | null = null;
+  private retryTimer: number | null = null;
 
-  if (!initRes.ok) {
-    const errText = await initRes.text().catch(() => initRes.statusText);
-    throw new Error(`Drive upload failed (${initRes.status}): ${errText}`);
+  constructor(params: {
+    file: File;
+    fileName?: string;
+    folderId: string;
+    getAccessToken: () => Promise<string | null>;
+    onStateChange: (state: DirectUploadState) => void;
+  }) {
+    this.file = params.file;
+    this.fileName = params.fileName?.trim() || params.file.name;
+    this.folderId = params.folderId;
+    this.getAccessToken = params.getAccessToken;
+    this.onStateChange = params.onStateChange;
   }
 
-  const uploadUrl = initRes.headers.get('location');
-  if (!uploadUrl) {
-    throw new Error('Google Drive did not return an upload URL.');
+  private emit(partial: Partial<DirectUploadState>) {
+    const loaded = partial.loadedBytes ?? this.offset;
+    const total = this.file.size;
+    const progress = total > 0 ? Math.min(100, Math.round((loaded / total) * 1000) / 10) : 0;
+    this.onStateChange({
+      status: 'uploading',
+      pausedReason: null,
+      loadedBytes: loaded,
+      totalBytes: total,
+      progress,
+      speed: 0,
+      message: '',
+      error: null,
+      driveFileId: this.createdFileId,
+      ...partial,
+    });
   }
 
-  return await new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('PUT', uploadUrl);
-    xhr.setRequestHeader('Content-Type', mimeType);
-
-    let lastTime = Date.now();
-    let lastLoaded = 0;
-    let smoothedSpeed = 0;
-
-    const handleAbort = () => {
-      xhr.abort();
-      reject(new Error('Upload cancelled.'));
+  private attachNetworkListeners() {
+    this.detachNetworkListeners();
+    this.offlineListener = () => {
+      if (!this.cancelled && !this.paused && this.activeXhr) {
+        this.pause('network');
+      }
     };
-    if (signal) {
-      if (signal.aborted) {
-        handleAbort();
+    this.onlineListener = () => {
+      if (!this.cancelled && this.paused) {
+        void this.resume();
+      }
+    };
+    window.addEventListener('offline', this.offlineListener);
+    window.addEventListener('online', this.onlineListener);
+  }
+
+  private detachNetworkListeners() {
+    if (this.offlineListener) {
+      window.removeEventListener('offline', this.offlineListener);
+      this.offlineListener = null;
+    }
+    if (this.onlineListener) {
+      window.removeEventListener('online', this.onlineListener);
+      this.onlineListener = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  async start(): Promise<void> {
+    this.paused = false;
+    this.cancelled = false;
+    this.attachNetworkListeners();
+    await this.runUploadLoop();
+  }
+
+  pause(reason: 'user' | 'network' = 'user'): void {
+    if (this.cancelled || this.paused) return;
+    this.paused = true;
+    this.activeXhr?.abort();
+    this.activeXhr = null;
+    this.emit({
+      status: 'paused',
+      pausedReason: reason,
+      speed: 0,
+      message:
+        reason === 'network'
+          ? 'Network lost — paused. Will auto-resume when back online.'
+          : 'Upload paused. Click Resume to continue without losing progress.',
+    });
+
+    if (reason === 'network') {
+      this.scheduleAutoRetry();
+    }
+  }
+
+  private scheduleAutoRetry() {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = window.setTimeout(() => {
+      if (this.cancelled || !this.paused) return;
+      if (navigator.onLine) {
+        void this.resume();
+      } else {
+        this.scheduleAutoRetry();
+      }
+    }, 6000);
+  }
+
+  async resume(): Promise<void> {
+    if (this.cancelled) return;
+    this.paused = false;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    await this.runUploadLoop();
+  }
+
+  async cancel(): Promise<void> {
+    this.cancelled = true;
+    this.paused = false;
+    this.detachNetworkListeners();
+    this.activeXhr?.abort();
+    this.activeXhr = null;
+
+    const token = await this.getAccessToken().catch(() => null);
+    if (this.uploadUrl) {
+      try {
+        await fetch(this.uploadUrl, {
+          method: 'DELETE',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+      } catch {
+        // Best-effort abort
+      }
+      this.uploadUrl = null;
+    }
+
+    if (this.createdFileId && token) {
+      try {
+        await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(this.createdFileId)}?supportsAllDrives=true`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+      } catch {
+        // Best-effort delete
+      }
+      this.createdFileId = null;
+    }
+
+    this.offset = 0;
+    this.emit({
+      status: 'cancelled',
+      loadedBytes: 0,
+      progress: 0,
+      speed: 0,
+      message: 'Cancelled — partial upload removed.',
+    });
+  }
+
+  private async queryConfirmedOffset(token: string): Promise<{ offset: number; completedId?: string }> {
+    if (!this.uploadUrl) return { offset: 0 };
+    const res = await fetch(this.uploadUrl, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Length': '0',
+        'Content-Range': `bytes */${this.file.size}`,
+      },
+    });
+    if (res.ok) {
+      const json = await res.json().catch(() => ({}));
+      return { offset: this.file.size, completedId: json.id || '' };
+    }
+    if (res.status === 308) {
+      const range = res.headers.get('range');
+      if (range) {
+        const match = range.match(/bytes=0-(\d+)/);
+        if (match) return { offset: Number(match[1]) + 1 };
+      }
+      return { offset: 0 };
+    }
+    throw new Error(`Session check returned ${res.status}`);
+  }
+
+  private async runUploadLoop(): Promise<void> {
+    const mimeType = this.file.type || 'video/mp4';
+    const total = this.file.size;
+
+    const token = await this.getAccessToken();
+    if (!token) {
+      this.emit({
+        status: 'paused',
+        pausedReason: 'user',
+        message: 'Google Sign-In required to upload.',
+      });
+      this.paused = true;
+      return;
+    }
+
+    try {
+      if (this.uploadUrl) {
+        try {
+          const check = await this.queryConfirmedOffset(token);
+          if (check.completedId !== undefined) {
+            this.createdFileId = check.completedId || null;
+            this.offset = total;
+            this.detachNetworkListeners();
+            this.emit({
+              status: 'completed',
+              loadedBytes: total,
+              progress: 100,
+              message: `"${this.fileName}" uploaded to Google Drive!`,
+              driveFileId: this.createdFileId,
+            });
+            return;
+          }
+          this.offset = check.offset;
+        } catch {
+          if (!navigator.onLine) {
+            this.pause('network');
+            return;
+          }
+          this.uploadUrl = null;
+          this.offset = 0;
+        }
+      }
+
+      if (!this.uploadUrl) {
+        const initRes = await fetch(
+          'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json; charset=UTF-8',
+              'X-Upload-Content-Length': String(total),
+              'X-Upload-Content-Type': mimeType,
+            },
+            body: JSON.stringify({
+              name: this.fileName,
+              parents: [this.folderId],
+            }),
+          }
+        );
+
+        if (!initRes.ok) {
+          const errText = await initRes.text().catch(() => initRes.statusText);
+          throw new Error(`Drive upload failed (${initRes.status}): ${errText}`);
+        }
+
+        const location = initRes.headers.get('location');
+        if (!location) {
+          throw new Error('Google Drive did not return an upload URL.');
+        }
+        this.uploadUrl = location;
+      }
+
+      let smoothedSpeed = 0;
+
+      while (this.offset < total) {
+        if (this.cancelled || this.paused) return;
+
+        const chunkEnd = Math.min(total, this.offset + DIRECT_CHUNK_SIZE);
+        const slice = this.file.slice(this.offset, chunkEnd);
+        const rangeHeader = `bytes ${this.offset}-${chunkEnd - 1}/${total}`;
+
+        const chunkResult = await new Promise<{ status: number; responseText: string }>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          this.activeXhr = xhr;
+          xhr.open('PUT', this.uploadUrl!);
+          xhr.setRequestHeader('Content-Type', mimeType);
+          xhr.setRequestHeader('Content-Range', rangeHeader);
+
+          let lastTime = Date.now();
+          let lastLoaded = 0;
+
+          xhr.upload.onprogress = (e) => {
+            if (!e.lengthComputable || this.paused || this.cancelled) return;
+            const now = Date.now();
+            const dt = (now - lastTime) / 1000;
+            if (dt >= 0.35) {
+              const instant = (e.loaded - lastLoaded) / dt;
+              smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.45 + instant * 0.55 : instant;
+              lastTime = now;
+              lastLoaded = e.loaded;
+            }
+            this.emit({
+              status: 'uploading',
+              loadedBytes: Math.min(total, this.offset + e.loaded),
+              speed: Math.max(0, Math.round(smoothedSpeed)),
+              message: `Uploading "${this.fileName}"...`,
+            });
+          };
+
+          xhr.onload = () => {
+            this.activeXhr = null;
+            resolve({ status: xhr.status, responseText: xhr.responseText });
+          };
+
+          xhr.onerror = () => {
+            this.activeXhr = null;
+            reject(new Error('Network error'));
+          };
+
+          xhr.onabort = () => {
+            this.activeXhr = null;
+            reject(new Error('Aborted'));
+          };
+
+          xhr.send(slice);
+        });
+
+        if (chunkResult.status === 308) {
+          this.offset = chunkEnd;
+          this.emit({
+            status: 'uploading',
+            loadedBytes: this.offset,
+            speed: Math.max(0, Math.round(smoothedSpeed)),
+            message: `Uploading "${this.fileName}"...`,
+          });
+          continue;
+        }
+
+        if (chunkResult.status >= 200 && chunkResult.status < 300) {
+          const parsed = JSON.parse(chunkResult.responseText || '{}');
+          this.createdFileId = parsed.id || null;
+          if (this.cancelled) {
+            await this.cancel();
+            return;
+          }
+          this.offset = total;
+          this.detachNetworkListeners();
+          this.emit({
+            status: 'completed',
+            loadedBytes: total,
+            progress: 100,
+            speed: 0,
+            message: `"${parsed.name || this.fileName}" uploaded to Google Drive!`,
+            driveFileId: this.createdFileId,
+          });
+          return;
+        }
+
+        throw new Error(`Drive upload failed (${chunkResult.status}): ${chunkResult.responseText}`);
+      }
+    } catch (err) {
+      if (this.cancelled || this.paused) return;
+      const msg = err instanceof Error ? err.message : 'Upload failed.';
+      if (!navigator.onLine || msg.toLowerCase().includes('network') || msg.toLowerCase().includes('failed to fetch')) {
+        this.pause('network');
         return;
       }
-      signal.addEventListener('abort', handleAbort, { once: true });
+      this.detachNetworkListeners();
+      this.emit({
+        status: 'error',
+        speed: 0,
+        error: msg,
+        message: 'Upload failed.',
+      });
     }
-
-    xhr.upload.onprogress = (e) => {
-      if (!e.lengthComputable) return;
-      const now = Date.now();
-      const dt = (now - lastTime) / 1000;
-      if (dt >= 0.35) {
-        const instantSpeed = (e.loaded - lastLoaded) / dt;
-        smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.4 + instantSpeed * 0.6 : instantSpeed;
-        lastTime = now;
-        lastLoaded = e.loaded;
-      }
-      onProgress?.(e.loaded, e.total, Math.max(0, Math.round(smoothedSpeed)));
-    };
-
-    xhr.onload = () => {
-      signal?.removeEventListener('abort', handleAbort);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          resolve(JSON.parse(xhr.responseText));
-        } catch {
-          resolve({ id: '', name: targetName });
-        }
-      } else {
-        reject(new Error(`Drive upload failed (${xhr.status}): ${xhr.responseText || xhr.statusText}`));
-      }
-    };
-
-    xhr.onerror = () => {
-      signal?.removeEventListener('abort', handleAbort);
-      reject(new Error('Network error while uploading to Google Drive.'));
-    };
-    xhr.send(file);
-  });
+  }
 }
 
 export function formatBytes(bytes: number): string {
@@ -368,4 +714,17 @@ export function formatBytes(bytes: number): string {
 export function formatSpeed(bytesPerSec: number): string {
   if (!bytesPerSec || bytesPerSec <= 0) return '0 KB/s';
   return `${formatBytes(bytesPerSec)}/s`;
+}
+
+export function formatEta(remainingBytes: number, bytesPerSec: number): string {
+  if (!bytesPerSec || bytesPerSec <= 0 || !remainingBytes || remainingBytes <= 0) {
+    return 'Calculating...';
+  }
+  const totalSec = Math.ceil(remainingBytes / bytesPerSec);
+  if (totalSec < 60) return `${totalSec}s left`;
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h ${m}m left`;
+  return `${m}m ${s}s left`;
 }
