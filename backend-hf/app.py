@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import inspect
 import os
 import re
 import shutil
@@ -10,6 +11,9 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+# Disable Gradio Node SSR so Gradio doesn't bind port 7860 before Uvicorn does
+os.environ["GRADIO_SSR_MODE"] = "False"
 
 import spaces  # Must be imported before gradio/fastapi on ZeroGPU Spaces
 import gradio as gr
@@ -902,7 +906,11 @@ with gr.Blocks(title="Upload Bridge") as demo:
     status_out = gr.Textbox(label="Status", value="Online")
     status_btn.click(fn=_zerogpu_status, outputs=status_out)
 
-app = gr.mount_gradio_app(app, demo, path="/")
+_mount_kwargs: Dict[str, Any] = {"path": "/"}
+if "ssr_mode" in inspect.signature(gr.mount_gradio_app).parameters:
+    _mount_kwargs["ssr_mode"] = False
+
+app = gr.mount_gradio_app(app, demo, **_mount_kwargs)
 
 
 if __name__ == "__main__":
