@@ -36,6 +36,7 @@ export interface AppConfig {
   googleClientId?: string;
   tmdbApiKey?: string;
   uploadBridgeUrl?: string;
+  laptopTunnelUrl?: string;
   siteName: string;
   catalogMode: CatalogMode;
 }

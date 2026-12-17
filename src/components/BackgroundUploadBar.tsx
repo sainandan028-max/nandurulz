@@ -2,12 +2,18 @@ import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { clearCatalogCache } from '../services/movieCatalog';
+import appConfig from '../config/appConfig';
 import {
-  getSavedBridgeUrl,
+  getSavedBridgeMode,
+  getSavedRenderUrl,
   getSavedBridgeSecret,
+  getTrackedJobRefs,
+  removeTrackedJobRef,
   hasActiveUploadFlag,
   setActiveUploadFlag,
-  listTorrentJobs,
+  fetchTorrentJobStatus,
+  createTorrentUploadJob,
+  wakeBridgeServer,
   pauseTorrentJob,
   resumeTorrentJob,
   cancelTorrentJob,
@@ -23,7 +29,7 @@ import {
 const BackgroundUploadBar: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
-  const { accessToken } = useAuth();
+  const { accessToken, hasUploadAccess } = useAuth();
 
   const [enabled, setEnabled] = useState<boolean>(hasActiveUploadFlag);
   const [jobs, setJobs] = useState<UploadJob[]>([]);
@@ -31,64 +37,106 @@ const BackgroundUploadBar: React.FC = () => {
   jobsRef.current = jobs;
   const [completedBanner, setCompletedBanner] = useState<UploadJob | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
-  const failedPollCountRef = useRef<number>(0);
+  const failureCountsRef = useRef<Record<string, number>>({});
   const recordedIdsRef = useRef<Set<string>>(new Set());
 
-  const recordFinishedJobs = useCallback((fetched: UploadJob[]) => {
-    for (const j of fetched) {
-      if (['completed', 'cancelled', 'error'].includes(j.status) && !recordedIdsRef.current.has(j.id)) {
-        recordedIdsRef.current.add(j.id);
-        recordTransferHistory({
-          id: j.id,
-          fileName: j.fileName,
-          status: j.status as 'completed' | 'cancelled' | 'error',
-          totalBytes: j.totalBytes,
-          driveFileId: j.driveFileId,
-          error: j.error,
-          source: 'cloud',
-          finishedAt: j.updatedAt || Date.now(),
-        });
-      }
+  const recordFinishedJob = useCallback((j: UploadJob) => {
+    if (['completed', 'cancelled', 'error'].includes(j.status) && !recordedIdsRef.current.has(j.id)) {
+      recordedIdsRef.current.add(j.id);
+      recordTransferHistory({
+        id: j.id,
+        fileName: j.fileName,
+        status: j.status as 'completed' | 'cancelled' | 'error',
+        totalBytes: j.totalBytes,
+        driveFileId: j.driveFileId,
+        error: j.error,
+        source: j.serverKind || 'cloud',
+        finishedAt: j.updatedAt || Date.now(),
+      });
     }
   }, []);
 
   const syncJobs = useCallback(async () => {
-    const bridgeUrl = getSavedBridgeUrl();
-    if (!bridgeUrl || !hasActiveUploadFlag()) {
+    const refs = getTrackedJobRefs();
+    if (refs.length === 0) {
       setJobs([]);
+      setActiveUploadFlag(false);
       return;
     }
 
-    try {
-      const secret = getSavedBridgeSecret();
-      const { jobs: fetched } = await listTorrentJobs(bridgeUrl, secret);
-      failedPollCountRef.current = 0;
+    const secret = getSavedBridgeSecret();
+    const mode = getSavedBridgeMode();
+    const renderUrl = getSavedRenderUrl();
+    const activeJobs: UploadJob[] = [];
 
-      recordFinishedJobs(fetched);
+    for (const ref of refs) {
+      try {
+        const { job } = await fetchTorrentJobStatus(ref.serverUrl, ref.id, secret, ref.serverKind);
+        failureCountsRef.current[ref.id] = 0;
 
-      const running = fetched.filter(isJobInProgress);
-      setJobs(running);
-
-      if (running.length === 0) {
-        const recentDone = fetched.find((j) => j.status === 'completed');
-        if (recentDone) {
-          clearCatalogCache();
-          window.dispatchEvent(new CustomEvent('library-refresh-needed'));
-          setCompletedBanner(recentDone);
+        if (isJobInProgress(job)) {
+          activeJobs.push(job);
+        } else {
+          recordFinishedJob(job);
+          removeTrackedJobRef(ref.id);
+          if (job.status === 'completed') {
+            clearCatalogCache();
+            window.dispatchEvent(new CustomEvent('library-refresh-needed'));
+            setCompletedBanner(job);
+          }
         }
-        setActiveUploadFlag(false);
-      }
-    } catch {
-      failedPollCountRef.current += 1;
-      // If Render restarted/slept after finishing and failed 4 consecutive polls while online, clear stale bar
-      if (navigator.onLine && failedPollCountRef.current >= 4) {
-        setJobs([]);
-        setActiveUploadFlag(false);
+      } catch (err: any) {
+        if (err?.status === 404) {
+          removeTrackedJobRef(ref.id);
+          continue;
+        }
+
+        const count = (failureCountsRef.current[ref.id] || 0) + 1;
+        failureCountsRef.current[ref.id] = count;
+
+        // Auto-failover Laptop -> Render mid-job if Laptop went offline while browser is online
+        if (
+          navigator.onLine &&
+          mode === 'auto' &&
+          ref.serverKind === 'laptop' &&
+          count >= 3 &&
+          renderUrl &&
+          accessToken &&
+          hasUploadAccess &&
+          (ref.magnetUri || ref.torrentBase64)
+        ) {
+          try {
+            await wakeBridgeServer(renderUrl);
+            const newJob = await createTorrentUploadJob({
+              baseUrl: renderUrl,
+              serverKind: 'render',
+              secret,
+              magnetUri: ref.magnetUri,
+              torrentBase64: ref.torrentBase64,
+              customTitle: ref.customTitle,
+              folderId: ref.folderId || appConfig.driveFolderId,
+              accessToken,
+            });
+            removeTrackedJobRef(ref.id);
+            activeJobs.push(newJob);
+            continue;
+          } catch {
+            // Render unreachable too; keep existing ref for next retry
+          }
+        } else if (navigator.onLine && count >= 5) {
+          removeTrackedJobRef(ref.id);
+          continue;
+        }
+
+        const existing = jobsRef.current.find((j) => j.id === ref.id);
+        if (existing) activeJobs.push(existing);
       }
     }
-  }, [recordFinishedJobs]);
 
-  // Auto-dismiss completion banner after 5 seconds so it never lingers at the bottom
+    setJobs(activeJobs);
+    setActiveUploadFlag(getTrackedJobRefs().length > 0);
+  }, [recordFinishedJob, accessToken, hasUploadAccess]);
+
   useEffect(() => {
     if (!completedBanner) return;
     const t = window.setTimeout(() => setCompletedBanner(null), 5000);
@@ -100,7 +148,6 @@ const BackgroundUploadBar: React.FC = () => {
       const active = hasActiveUploadFlag();
       setEnabled(active);
       if (active) {
-        failedPollCountRef.current = 0;
         void syncJobs();
       } else {
         setJobs([]);
@@ -126,61 +173,51 @@ const BackgroundUploadBar: React.FC = () => {
     };
   }, [enabled, syncJobs]);
 
-  // If a running/auth-paused job exists and accessToken silently refreshed, push fresh token
   useEffect(() => {
     if (!accessToken) return;
     const currentJobs = jobsRef.current;
     if (currentJobs.length === 0) return;
-    const bridgeUrl = getSavedBridgeUrl();
     const secret = getSavedBridgeSecret();
-    if (!bridgeUrl) return;
     for (const job of currentJobs) {
-      if (job.pausedReason === 'auth' || isJobInProgress(job)) {
-        void updateJobAccessToken(bridgeUrl, job.id, accessToken, secret);
+      if (job.serverUrl && (job.pausedReason === 'auth' || isJobInProgress(job))) {
+        void updateJobAccessToken(job.serverUrl, job.id, accessToken, secret, job.serverKind);
       }
     }
   }, [accessToken]);
 
-  // On /upload, the full page already renders the queue controls
   if (location.pathname === '/upload') return null;
   if (jobs.length === 0 && !completedBanner) return null;
 
-  const bridgeUrl = getSavedBridgeUrl();
-  const bridgeSecret = getSavedBridgeSecret();
+  const secret = getSavedBridgeSecret();
 
   const handlePauseOrResume = async (job: UploadJob) => {
-    if (!bridgeUrl) return;
+    if (!job.serverUrl) return;
     setBusyJobId(job.id);
     try {
       const updated =
         job.status === 'paused'
-          ? await resumeTorrentJob(bridgeUrl, job.id, accessToken, bridgeSecret)
-          : await pauseTorrentJob(bridgeUrl, job.id, bridgeSecret);
+          ? await resumeTorrentJob(job.serverUrl, job.id, accessToken, secret, job.serverKind)
+          : await pauseTorrentJob(job.serverUrl, job.id, secret, job.serverKind);
       setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
     } catch {
-      // If job no longer exists on Render (already finished/restarted), clear stale bar
       await syncJobs();
     } finally {
       setBusyJobId(null);
     }
   };
 
-  const handleCancel = async (jobId: string) => {
-    setBusyJobId(jobId);
+  const handleCancel = async (job: UploadJob) => {
+    setBusyJobId(job.id);
     try {
-      if (bridgeUrl) {
-        await cancelTorrentJob(bridgeUrl, jobId, bridgeSecret);
+      if (job.serverUrl) {
+        const cancelled = await cancelTorrentJob(job.serverUrl, job.id, secret, job.serverKind);
+        recordFinishedJob(cancelled);
       }
     } catch {
-      // Even if Render already finished/restarted (404), always remove the stale item cleanly
+      // Remove stale ref even if server restarted (404)
     } finally {
-      setJobs((prev) => {
-        const remaining = prev.filter((j) => j.id !== jobId);
-        if (remaining.length === 0) {
-          setActiveUploadFlag(false);
-        }
-        return remaining;
-      });
+      removeTrackedJobRef(job.id);
+      setJobs((prev) => prev.filter((j) => j.id !== job.id));
       setBusyJobId(null);
     }
   };
@@ -192,7 +229,7 @@ const BackgroundUploadBar: React.FC = () => {
         bottom: '16px',
         right: '16px',
         zIndex: 900,
-        width: 'min(390px, calc(100vw - 32px))',
+        width: 'min(400px, calc(100vw - 32px))',
         display: 'flex',
         flexDirection: 'column',
         gap: '10px',
@@ -239,6 +276,7 @@ const BackgroundUploadBar: React.FC = () => {
           : isUploading
           ? formatEta(Math.max(0, job.totalBytes - job.uploadedBytes), job.uploadSpeed)
           : formatEta(Math.max(0, job.totalBytes - job.downloadedBytes), job.downloadSpeed);
+        const serverTag = job.serverKind === 'laptop' ? '💻' : '☁️';
 
         return (
           <div
@@ -268,7 +306,7 @@ const BackgroundUploadBar: React.FC = () => {
                 }}
                 title="Open Upload Manager"
               >
-                {isUploading ? '⬆' : '⬇'} {job.fileName}
+                {serverTag} {job.fileName}
               </button>
               <span style={{ fontSize: '12px', color: 'var(--accent-primary)', whiteSpace: 'nowrap' }}>
                 {pct}%
@@ -307,7 +345,7 @@ const BackgroundUploadBar: React.FC = () => {
             >
               <span>
                 {speedText}
-                {etaText ? ` • ${etaText}` : ''} • Server: {formatBytes(job.serverDiskBytes)}
+                {etaText ? ` • ${etaText}` : ''} • Temp: {formatBytes(job.serverDiskBytes)}
               </span>
               <div style={{ display: 'flex', gap: '6px' }}>
                 <button
@@ -324,7 +362,7 @@ const BackgroundUploadBar: React.FC = () => {
                   className="btn-secondary btn-small"
                   style={{ padding: '3px 8px', fontSize: '11px', color: 'var(--error)' }}
                   disabled={busyJobId === job.id}
-                  onClick={() => void handleCancel(job.id)}
+                  onClick={() => void handleCancel(job)}
                 >
                   ✕ Cancel
                 </button>

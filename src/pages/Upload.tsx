@@ -4,15 +4,23 @@ import appConfig from '../config/appConfig';
 import { useAuth } from '../contexts/AuthContext';
 import { clearCatalogCache } from '../services/movieCatalog';
 import {
-  getSavedBridgeUrl,
-  saveBridgeUrl,
+  getSavedBridgeMode,
+  saveBridgeMode,
+  getSavedLaptopUrl,
+  saveLaptopUrl,
+  getSavedRenderUrl,
+  saveRenderUrl,
   getSavedBridgeSecret,
   saveBridgeSecret,
+  getTrackedJobRefs,
+  removeTrackedJobRef,
   setActiveUploadFlag,
   isJobInProgress,
+  probeAndResolveRouting,
   wakeBridgeServer,
   createTorrentUploadJob,
   listTorrentJobs,
+  fetchTorrentJobStatus,
   pauseTorrentJob,
   resumeTorrentJob,
   cancelTorrentJob,
@@ -21,6 +29,8 @@ import {
   recordTransferHistory,
   clearTransferHistory,
   DirectResumableUploader,
+  type BridgeKind,
+  type BridgeMode,
   type DirectUploadState,
   type TransferHistoryItem,
   formatBytes,
@@ -38,11 +48,17 @@ const UploadPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<UploadTab>('torrent');
   const [isOnline, setIsOnline] = useState<boolean>(() => navigator.onLine);
 
-  // Render bridge state
-  const [bridgeUrl, setBridgeUrl] = useState<string>(getSavedBridgeUrl);
+  // Dual-engine routing state
+  const [bridgeMode, setBridgeMode] = useState<BridgeMode>(getSavedBridgeMode);
+  const [laptopUrl, setLaptopUrl] = useState<string>(getSavedLaptopUrl);
+  const [renderUrl, setRenderUrl] = useState<string>(getSavedRenderUrl);
   const [bridgeSecret, setBridgeSecret] = useState<string>(getSavedBridgeSecret);
-  const [serverStatus, setServerStatus] = useState<'idle' | 'waking' | 'ready' | 'error'>('idle');
-  const [serverStatusText, setServerStatusText] = useState<string>('');
+
+  const [laptopOnline, setLaptopOnline] = useState<boolean>(false);
+  const [renderOnline, setRenderOnline] = useState<boolean>(false);
+  const [activeKind, setActiveKind] = useState<BridgeKind>('render');
+  const [engineChecking, setEngineChecking] = useState<boolean>(false);
+  const [engineStatusText, setEngineStatusText] = useState<string>('Checking available upload servers...');
   const [totalServerDiskBytes, setTotalServerDiskBytes] = useState<number>(0);
 
   // Torrent form state
@@ -52,8 +68,9 @@ const UploadPage: React.FC = () => {
   const [customTitle, setCustomTitle] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [failoverNotice, setFailoverNotice] = useState<string | null>(null);
 
-  // Jobs list (active only) & persistent history
+  // Active jobs & persistent history
   const [jobs, setJobs] = useState<UploadJob[]>([]);
   const jobsRef = useRef<UploadJob[]>([]);
   jobsRef.current = jobs;
@@ -62,6 +79,7 @@ const UploadPage: React.FC = () => {
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const recordedIdsRef = useRef<Set<string>>(new Set());
+  const jobFailureCountsRef = useRef<Record<string, number>>({});
 
   // Direct resumable file upload state
   const [selectedVideo, setSelectedVideo] = useState<File | null>(null);
@@ -94,7 +112,7 @@ const UploadPage: React.FC = () => {
           totalBytes: j.totalBytes,
           driveFileId: j.driveFileId,
           error: j.error,
-          source: 'cloud',
+          source: j.serverKind || 'cloud',
           finishedAt: j.updatedAt || Date.now(),
         });
         if (j.status === 'completed') {
@@ -108,14 +126,192 @@ const UploadPage: React.FC = () => {
     }
   }, []);
 
-  const refreshQueueFromServer = useCallback(async (url: string, secret: string) => {
-    const data = await listTorrentJobs(url, secret);
-    syncHistoryFromJobs(data.jobs);
-    const running = data.jobs.filter(isJobInProgress);
-    setJobs(running);
-    setTotalServerDiskBytes(data.totalServerDiskBytes);
-    setActiveUploadFlag(running.length > 0);
-  }, [syncHistoryFromJobs]);
+  const ensureDriveUploadToken = useCallback(async (): Promise<string | null> => {
+    if (hasUploadAccess && accessToken) {
+      return accessToken;
+    }
+    return await loginForUpload();
+  }, [hasUploadAccess, accessToken, loginForUpload]);
+
+  const runRoutingProbe = useCallback(
+    async (explicitMode?: BridgeMode, explicitLaptop?: string, explicitRender?: string, wakeRenderIfDown = false) => {
+      const mode = explicitMode ?? bridgeMode;
+      const cleanLaptop = saveLaptopUrl(explicitLaptop ?? laptopUrl);
+      const cleanRender = saveRenderUrl(explicitRender ?? renderUrl);
+      saveBridgeMode(mode);
+      saveBridgeSecret(bridgeSecret);
+
+      setEngineChecking(true);
+      try {
+        let probe = await probeAndResolveRouting({
+          mode,
+          laptopUrl: cleanLaptop,
+          renderUrl: cleanRender,
+        });
+
+        if (probe.laptopUrl !== laptopUrl) {
+          setLaptopUrl(probe.laptopUrl);
+        }
+
+        // If Laptop isn't online (or mode is render-only) and Render was asleep, wake Render when requested
+        if (wakeRenderIfDown && !probe.renderOnline && (mode === 'render' || (mode === 'auto' && !probe.laptopOnline))) {
+          setEngineStatusText('Waking Render Cloud server (cold start can take 30–50s)...');
+          const rHealth = await wakeBridgeServer(cleanRender, (attempt, max) => {
+            setEngineStatusText(`Waking Render Cloud server (${attempt}/${max})...`);
+          });
+          probe = {
+            ...probe,
+            renderOnline: true,
+            renderHealth: rHealth,
+          };
+          if (rHealth.laptopTunnelUrl && mode === 'auto') {
+            const discovered = saveLaptopUrl(rHealth.laptopTunnelUrl);
+            setLaptopUrl(discovered);
+            const recheck = await probeAndResolveRouting({
+              mode,
+              laptopUrl: discovered,
+              renderUrl: cleanRender,
+            });
+            probe = recheck;
+          }
+        }
+
+        setLaptopOnline(probe.laptopOnline);
+        setRenderOnline(probe.renderOnline);
+        setActiveKind(probe.activeKind);
+
+        if (mode === 'auto') {
+          if (probe.laptopOnline) {
+            setEngineStatusText('Auto Routing: Using Laptop Tunnel (Online • Full Speed)');
+          } else if (probe.renderOnline) {
+            setEngineStatusText('Auto Routing: Laptop offline — using Render Cloud');
+          } else {
+            setEngineStatusText('Auto Routing: Laptop offline • Render Cloud sleeping (auto-wakes on upload)');
+          }
+        } else if (mode === 'laptop') {
+          setEngineStatusText(
+            probe.laptopOnline
+              ? 'Laptop Tunnel Only: Connected'
+              : 'Laptop Tunnel Only: Offline (start backend/start-tunnel.bat on your laptop)'
+          );
+        } else {
+          setEngineStatusText(
+            probe.renderOnline
+              ? 'Render Cloud Only: Connected'
+              : 'Render Cloud Only: Sleeping (auto-wakes when you upload)'
+          );
+        }
+
+        return probe;
+      } finally {
+        setEngineChecking(false);
+      }
+    },
+    [bridgeMode, laptopUrl, renderUrl, bridgeSecret]
+  );
+
+  // Sync active jobs across BOTH tracked job refs and any online servers
+  const syncAllJobs = useCallback(async () => {
+    const secret = getSavedBridgeSecret();
+    const refs = getTrackedJobRefs();
+    const collected = new Map<string, UploadJob>();
+    let combinedDisk = 0;
+
+    // 1. Poll every tracked active job from its owning server
+    for (const ref of refs) {
+      try {
+        const { job } = await fetchTorrentJobStatus(ref.serverUrl, ref.id, secret, ref.serverKind);
+        jobFailureCountsRef.current[ref.id] = 0;
+
+        if (isJobInProgress(job)) {
+          collected.set(job.id, job);
+          combinedDisk += job.serverDiskBytes || 0;
+        } else {
+          syncHistoryFromJobs([job]);
+          removeTrackedJobRef(ref.id);
+        }
+      } catch (err: any) {
+        if (err?.status === 404) {
+          removeTrackedJobRef(ref.id);
+          continue;
+        }
+
+        const count = (jobFailureCountsRef.current[ref.id] || 0) + 1;
+        jobFailureCountsRef.current[ref.id] = count;
+
+        // Auto-failover: if a Laptop job drops mid-transfer while browser is online & mode is Auto, re-queue on Render!
+        if (
+          navigator.onLine &&
+          bridgeMode === 'auto' &&
+          ref.serverKind === 'laptop' &&
+          count >= 3 &&
+          renderUrl &&
+          (ref.magnetUri || ref.torrentBase64)
+        ) {
+          try {
+            const token = await ensureDriveUploadToken();
+            if (token) {
+              setFailoverNotice(`Laptop went offline — moving "${ref.fileName || 'download'}" to Render Cloud...`);
+              await wakeBridgeServer(renderUrl);
+              const failoverJob = await createTorrentUploadJob({
+                baseUrl: renderUrl,
+                serverKind: 'render',
+                secret,
+                magnetUri: ref.magnetUri,
+                torrentBase64: ref.torrentBase64,
+                customTitle: ref.customTitle,
+                folderId: ref.folderId || appConfig.driveFolderId,
+                accessToken: token,
+              });
+              removeTrackedJobRef(ref.id);
+              collected.set(failoverJob.id, failoverJob);
+              setLaptopOnline(false);
+              setActiveKind('render');
+              setFailoverNotice(`"${failoverJob.fileName}" failed over to Render Cloud seamlessly.`);
+              continue;
+            }
+          } catch {
+            // Keep ref for retry
+          }
+        }
+
+        const prevJob = jobsRef.current.find((j) => j.id === ref.id);
+        if (prevJob) collected.set(prevJob.id, prevJob);
+      }
+    }
+
+    // 2. Also discover jobs started from another device on currently online servers
+    const serverCandidates: Array<{ url: string; kind: BridgeKind }> = [];
+    if (laptopOnline && laptopUrl) serverCandidates.push({ url: laptopUrl, kind: 'laptop' });
+    if (renderOnline && renderUrl) serverCandidates.push({ url: renderUrl, kind: 'render' });
+
+    for (const srv of serverCandidates) {
+      try {
+        const res = await listTorrentJobs(srv.url, secret, srv.kind);
+        syncHistoryFromJobs(res.jobs);
+        for (const j of res.jobs) {
+          if (isJobInProgress(j) && !collected.has(j.id)) {
+            collected.set(j.id, j);
+          }
+        }
+        if (res.totalServerDiskBytes > combinedDisk) {
+          combinedDisk = res.totalServerDiskBytes;
+        }
+      } catch {
+        // Ignore transient list errors
+      }
+    }
+
+    const nextActive = Array.from(collected.values()).sort((a, b) => b.createdAt - a.createdAt);
+    setJobs(nextActive);
+    setTotalServerDiskBytes(combinedDisk);
+    setActiveUploadFlag(nextActive.length > 0 || getTrackedJobRefs().length > 0);
+  }, [bridgeMode, laptopOnline, laptopUrl, renderOnline, renderUrl, syncHistoryFromJobs, ensureDriveUploadToken]);
+
+  // Initial engine probe & restore on mount
+  useEffect(() => {
+    void runRoutingProbe().then(() => void syncAllJobs());
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onHistoryUpdate = () => setHistory(getTransferHistory());
@@ -123,47 +319,11 @@ const UploadPage: React.FC = () => {
     return () => window.removeEventListener('transfer-history-updated', onHistoryUpdate);
   }, []);
 
-  const handleWakeAndConnect = useCallback(async () => {
-    const cleanUrl = saveBridgeUrl(bridgeUrl);
-    saveBridgeSecret(bridgeSecret);
-    setBridgeUrl(cleanUrl);
-    setFormError(null);
-    setServerStatus('waking');
-    setServerStatusText('Connecting to cloud upload server...');
-
-    try {
-      const health = await wakeBridgeServer(cleanUrl, (attempt, max) => {
-        setServerStatusText(`Connecting to server (attempt ${attempt}/${max})...`);
-      });
-      setServerStatus('ready');
-      setTotalServerDiskBytes(health.totalServerDiskBytes || 0);
-      setServerStatusText(
-        `Connected (${health.activeJobs} active job${health.activeJobs === 1 ? '' : 's'} • Server temp: ${formatBytes(
-          health.totalServerDiskBytes || 0
-        )})`
-      );
-      try {
-        await refreshQueueFromServer(cleanUrl, bridgeSecret);
-      } catch {
-        // Ignore if secret isn't entered yet
-      }
-      return cleanUrl;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to reach upload server.';
-      setServerStatus('error');
-      setServerStatusText(msg);
-      throw err;
-    }
-  }, [bridgeUrl, bridgeSecret, refreshQueueFromServer]);
-
-  // Monitor browser online/offline state and auto-sync when connection comes back
+  // Monitor browser online/offline state
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
-      const saved = getSavedBridgeUrl();
-      if (saved) {
-        void refreshQueueFromServer(saved, getSavedBridgeSecret()).catch(() => {});
-      }
+      void runRoutingProbe().then(() => void syncAllJobs());
     };
     const onOffline = () => setIsOnline(false);
 
@@ -173,25 +333,21 @@ const UploadPage: React.FC = () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [refreshQueueFromServer]);
+  }, [runRoutingProbe, syncAllJobs]);
 
-  // Restore queue automatically on mount when returning from Home/other pages
+  // Background routing monitor (every 10s): detects Laptop coming back online -> switches back to Laptop automatically!
   useEffect(() => {
-    const saved = getSavedBridgeUrl();
-    if (!saved) return;
-    void refreshQueueFromServer(saved, getSavedBridgeSecret())
-      .then(() => {
-        setServerStatus('ready');
-        setServerStatusText('Connected to cloud upload server');
-      })
-      .catch(() => {
-        // Server may be sleeping; user can wake on demand or click Wake / Test Server
-      });
-  }, [refreshQueueFromServer]);
+    if (bridgeMode !== 'auto') return;
+    const timer = window.setInterval(() => {
+      if (!navigator.onLine) return;
+      void runRoutingProbe();
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [bridgeMode, runRoutingProbe]);
 
-  // Poll jobs every 2.5s while any job is running or paused
+  // Poll active jobs every 2.5s
   useEffect(() => {
-    if (!hasLiveJobs || !bridgeUrl) {
+    if (!hasLiveJobs) {
       if (pollTimerRef.current) {
         clearInterval(pollTimerRef.current);
         pollTimerRef.current = null;
@@ -199,17 +355,10 @@ const UploadPage: React.FC = () => {
       return;
     }
 
-    const poll = async () => {
-      if (!navigator.onLine) return;
-      try {
-        await refreshQueueFromServer(bridgeUrl, bridgeSecret);
-      } catch {
-        // Transient polling error; retry on next tick
-      }
-    };
-
     pollTimerRef.current = window.setInterval(() => {
-      void poll();
+      if (navigator.onLine) {
+        void syncAllJobs();
+      }
     }, 2500);
     return () => {
       if (pollTimerRef.current) {
@@ -217,20 +366,24 @@ const UploadPage: React.FC = () => {
         pollTimerRef.current = null;
       }
     };
-  }, [hasLiveJobs, bridgeUrl, bridgeSecret, refreshQueueFromServer]);
+  }, [hasLiveJobs, syncAllJobs]);
 
-  // Keep running/auth-paused cloud jobs synced only when accessToken itself changes (never depend on jobs to avoid update loops)
+  // Keep running/auth-paused jobs synced only when accessToken itself changes
   useEffect(() => {
-    if (!accessToken || !hasUploadAccess || !bridgeUrl) return;
+    if (!accessToken || !hasUploadAccess) return;
     const active = jobsRef.current.filter(isJobInProgress);
     for (const job of active) {
-      void updateJobAccessToken(bridgeUrl, job.id, accessToken, bridgeSecret).then((updated) => {
-        if (updated) {
-          setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
-        }
-      });
+      if (job.serverUrl) {
+        void updateJobAccessToken(job.serverUrl, job.id, accessToken, bridgeSecret, job.serverKind).then(
+          (updated) => {
+            if (updated) {
+              setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+            }
+          }
+        );
+      }
     }
-  }, [accessToken, hasUploadAccess, bridgeUrl, bridgeSecret]);
+  }, [accessToken, hasUploadAccess, bridgeSecret]);
 
   const handleTorrentFilePick = (file: File | null) => {
     if (!file) return;
@@ -245,16 +398,10 @@ const UploadPage: React.FC = () => {
     reader.readAsDataURL(file);
   };
 
-  const ensureDriveUploadToken = useCallback(async (): Promise<string | null> => {
-    if (hasUploadAccess && accessToken) {
-      return accessToken;
-    }
-    return await loginForUpload();
-  }, [hasUploadAccess, accessToken, loginForUpload]);
-
   const handleTorrentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    setFailoverNotice(null);
 
     if (!magnetUri.trim() && !torrentBase64) {
       setFormError('Paste a magnet:? link or drop a .torrent file.');
@@ -273,11 +420,19 @@ const UploadPage: React.FC = () => {
         return;
       }
 
-      const activeUrl =
-        serverStatus === 'ready' ? saveBridgeUrl(bridgeUrl) : await handleWakeAndConnect();
+      // Resolve live server right at submit time (wake Render automatically if selected/fallback)
+      const probe = await runRoutingProbe(bridgeMode, laptopUrl, renderUrl, true);
+
+      if (bridgeMode === 'laptop' && !probe.laptopOnline) {
+        throw new Error('Laptop Tunnel is offline. Start backend/start-tunnel.bat on your laptop or switch mode to Auto.');
+      }
+      if (!probe.activeUrl) {
+        throw new Error('No upload server URL is configured.');
+      }
 
       const job = await createTorrentUploadJob({
-        baseUrl: activeUrl,
+        baseUrl: probe.activeUrl,
+        serverKind: probe.activeKind,
         secret: bridgeSecret,
         magnetUri: magnetUri.trim() || undefined,
         torrentBase64: torrentBase64 || undefined,
@@ -298,11 +453,12 @@ const UploadPage: React.FC = () => {
     }
   };
 
-  const handlePauseJob = async (jobId: string) => {
-    setBusyJobId(jobId);
+  const handlePauseJob = async (job: UploadJob) => {
+    if (!job.serverUrl) return;
+    setBusyJobId(job.id);
     setFormError(null);
     try {
-      const updated = await pauseTorrentJob(bridgeUrl, jobId, bridgeSecret);
+      const updated = await pauseTorrentJob(job.serverUrl, job.id, bridgeSecret, job.serverKind);
       setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Could not pause job.');
@@ -311,12 +467,13 @@ const UploadPage: React.FC = () => {
     }
   };
 
-  const handleResumeJob = async (jobId: string) => {
-    setBusyJobId(jobId);
+  const handleResumeJob = async (job: UploadJob) => {
+    if (!job.serverUrl) return;
+    setBusyJobId(job.id);
     setFormError(null);
     try {
       const token = await ensureDriveUploadToken();
-      const updated = await resumeTorrentJob(bridgeUrl, jobId, token, bridgeSecret);
+      const updated = await resumeTorrentJob(job.serverUrl, job.id, token, bridgeSecret, job.serverKind);
       setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Could not resume job.');
@@ -325,38 +482,31 @@ const UploadPage: React.FC = () => {
     }
   };
 
-  const handleCancelJob = async (jobId: string) => {
-    setBusyJobId(jobId);
+  const handleCancelJob = async (job: UploadJob) => {
+    setBusyJobId(job.id);
     setFormError(null);
-    const target = jobs.find((j) => j.id === jobId);
     try {
-      const updated = await cancelTorrentJob(bridgeUrl, jobId, bridgeSecret);
-      syncHistoryFromJobs([updated]);
-    } catch (err) {
-      // If Render returned 404 (already finished/restarted), still remove it cleanly
-      if (target) {
-        recordedIdsRef.current.add(target.id);
-        setHistory(
-          recordTransferHistory({
-            id: target.id,
-            fileName: target.fileName,
-            status: 'cancelled',
-            totalBytes: target.totalBytes,
-            driveFileId: null,
-            error: null,
-            source: 'cloud',
-            finishedAt: Date.now(),
-          })
-        );
-      } else {
-        setFormError(err instanceof Error ? err.message : 'Could not cancel job.');
+      if (job.serverUrl) {
+        const updated = await cancelTorrentJob(job.serverUrl, job.id, bridgeSecret, job.serverKind);
+        syncHistoryFromJobs([updated]);
       }
+    } catch {
+      recordedIdsRef.current.add(job.id);
+      setHistory(
+        recordTransferHistory({
+          id: job.id,
+          fileName: job.fileName,
+          status: 'cancelled',
+          totalBytes: job.totalBytes,
+          driveFileId: null,
+          error: null,
+          source: job.serverKind || 'cloud',
+          finishedAt: Date.now(),
+        })
+      );
     } finally {
-      setJobs((prev) => {
-        const next = prev.filter((j) => j.id !== jobId);
-        setActiveUploadFlag(next.some(isJobInProgress));
-        return next;
-      });
+      removeTrackedJobRef(job.id);
+      setJobs((prev) => prev.filter((j) => j.id !== job.id));
       setBusyJobId(null);
     }
   };
@@ -417,7 +567,7 @@ const UploadPage: React.FC = () => {
         </button>
         <h1 className="admin-title">Upload Movies to Drive</h1>
         <p className="admin-subtitle">
-          Paste a magnet link to download in the cloud and save directly to Google Drive, or upload a video file from this device.
+          Automatically uses your fast Laptop Tunnel whenever your laptop is on, and seamlessly falls back to Render Cloud when it is off.
         </p>
       </header>
 
@@ -426,7 +576,7 @@ const UploadPage: React.FC = () => {
           <div className="admin-notice" style={{ borderColor: 'var(--warning)' }}>
             <h3 style={{ color: 'var(--warning)' }}>📡 Your device is offline</h3>
             <p>
-              Your cloud upload server keeps downloading queued magnet links. Direct file uploads from this device are paused and will auto-resume once internet returns.
+              Any cloud upload already running continues on the server. Direct file uploads from this device are paused and will auto-resume once internet returns.
             </p>
           </div>
         )}
@@ -477,40 +627,114 @@ const UploadPage: React.FC = () => {
 
         {activeTab === 'torrent' ? (
           <>
-            {/* Cloud Upload Server Config */}
+            {/* Routing Engine Card */}
             <div className="admin-form">
-              <div className="form-group">
-                <label htmlFor="bridge-url">Cloud Upload Server URL</label>
-                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '14px' }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '16px' }}>Upload Server Routing</div>
+                  <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                    {engineStatusText}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary btn-small"
+                  onClick={() => void runRoutingProbe(bridgeMode, laptopUrl, renderUrl, true).then(() => void syncAllJobs())}
+                  disabled={engineChecking}
+                >
+                  {engineChecking ? 'Checking...' : 'Test & Connect'}
+                </button>
+              </div>
+
+              {/* 3-way Mode Selector */}
+              <div className="category-tabs" style={{ marginBottom: '16px' }}>
+                <button
+                  type="button"
+                  className={`category-tab ${bridgeMode === 'auto' ? 'active' : ''}`}
+                  onClick={() => {
+                    setBridgeMode('auto');
+                    void runRoutingProbe('auto', laptopUrl, renderUrl, false);
+                  }}
+                >
+                  ⚡ Auto (Laptop → Render)
+                </button>
+                <button
+                  type="button"
+                  className={`category-tab ${bridgeMode === 'laptop' ? 'active' : ''}`}
+                  onClick={() => {
+                    setBridgeMode('laptop');
+                    void runRoutingProbe('laptop', laptopUrl, renderUrl, false);
+                  }}
+                >
+                  💻 Laptop Tunnel Only
+                </button>
+                <button
+                  type="button"
+                  className={`category-tab ${bridgeMode === 'render' ? 'active' : ''}`}
+                  onClick={() => {
+                    setBridgeMode('render');
+                    void runRoutingProbe('render', laptopUrl, renderUrl, false);
+                  }}
+                >
+                  ☁️ Render Cloud Only
+                </button>
+              </div>
+
+              {/* Dual Health Pills */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '12px', marginBottom: '14px' }}>
+                <div
+                  style={{
+                    background: 'var(--bg-surface)',
+                    padding: '12px',
+                    borderRadius: '8px',
+                    border: `1px solid ${activeKind === 'laptop' && laptopOnline ? 'var(--success)' : 'var(--border-card)'}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                    <span style={{ fontWeight: 600, fontSize: '14px' }}>💻 Laptop Tunnel</span>
+                    <span style={{ fontSize: '12px', color: laptopOnline ? 'var(--success)' : 'var(--text-muted)' }}>
+                      {laptopOnline ? '● Online (Active)' : '○ Offline'}
+                    </span>
+                  </div>
                   <input
-                    id="bridge-url"
+                    id="laptop-url"
+                    type="url"
+                    placeholder="Auto-discovered when start-tunnel.bat runs"
+                    value={laptopUrl}
+                    onChange={(e) => {
+                      setLaptopUrl(e.target.value);
+                      saveLaptopUrl(e.target.value);
+                    }}
+                    style={{ fontSize: '13px', padding: '8px' }}
+                  />
+                </div>
+
+                <div
+                  style={{
+                    background: 'var(--bg-surface)',
+                    padding: '12px',
+                    borderRadius: '8px',
+                    border: `1px solid ${activeKind === 'render' ? 'var(--accent-primary)' : 'var(--border-card)'}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                    <span style={{ fontWeight: 600, fontSize: '14px' }}>☁️ Render Cloud (Fallback)</span>
+                    <span style={{ fontSize: '12px', color: renderOnline ? 'var(--success)' : 'var(--text-muted)' }}>
+                      {renderOnline ? (activeKind === 'render' ? '● Online (Active)' : '● Standby') : '○ Sleeping'}
+                    </span>
+                  </div>
+                  <input
+                    id="render-url"
                     type="url"
                     placeholder="https://nandurulz.onrender.com"
-                    value={bridgeUrl}
+                    value={renderUrl}
                     onChange={(e) => {
-                      setBridgeUrl(e.target.value);
-                      setServerStatus('idle');
+                      setRenderUrl(e.target.value);
+                      saveRenderUrl(e.target.value);
                     }}
-                    style={{ flex: 1, minWidth: '220px' }}
+                    style={{ fontSize: '13px', padding: '8px' }}
                   />
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => void handleWakeAndConnect()}
-                    disabled={serverStatus === 'waking' || !bridgeUrl.trim()}
-                  >
-                    {serverStatus === 'waking' ? 'Connecting...' : 'Test & Connect'}
-                  </button>
                 </div>
-                {serverStatusText && (
-                  <p
-                    className={`validation-status ${
-                      serverStatus === 'ready' ? 'valid' : serverStatus === 'error' ? 'invalid' : ''
-                    }`}
-                  >
-                    {serverStatusText}
-                  </p>
-                )}
               </div>
 
               <div className="form-group" style={{ marginBottom: 0 }}>
@@ -527,6 +751,12 @@ const UploadPage: React.FC = () => {
                 />
               </div>
             </div>
+
+            {failoverNotice && (
+              <div className="admin-notice" style={{ borderColor: 'var(--accent-primary)' }}>
+                <p style={{ color: 'var(--accent-primary)' }}>⚡ {failoverNotice}</p>
+              </div>
+            )}
 
             {/* Magnet / .torrent Form */}
             <form className="admin-form" onSubmit={handleTorrentSubmit}>
@@ -575,10 +805,18 @@ const UploadPage: React.FC = () => {
 
               <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
                 <button type="submit" className="btn-primary" disabled={submitting}>
-                  {submitting ? 'Starting Transfer...' : '⬇ Download & Save to Google Drive'}
+                  {submitting
+                    ? 'Starting Transfer...'
+                    : `⬇ Upload via ${
+                        bridgeMode === 'laptop' || (bridgeMode === 'auto' && laptopOnline)
+                          ? 'Laptop Tunnel'
+                          : bridgeMode === 'render'
+                          ? 'Render Cloud'
+                          : 'Best Available Server'
+                      }`}
                 </button>
                 <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                  Continues in the cloud even if you switch tabs or close the browser; pause or cancel anytime.
+                  Auto mode prefers your Laptop when online, fails over to Render if it goes offline, and switches back when your Laptop returns.
                 </span>
               </div>
             </form>
@@ -600,7 +838,7 @@ const UploadPage: React.FC = () => {
               </div>
             )}
 
-            {/* Active Transfers (running or paused only) */}
+            {/* Active Transfers */}
             {activeJobs.length > 0 && (
               <div className="generated-section">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
@@ -633,7 +871,21 @@ const UploadPage: React.FC = () => {
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
                           <div>
-                            <div style={{ fontWeight: 700, fontSize: '16px' }}>{job.fileName}</div>
+                            <div style={{ fontWeight: 700, fontSize: '16px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <span>{job.fileName}</span>
+                              <span
+                                style={{
+                                  fontSize: '11px',
+                                  fontWeight: 600,
+                                  padding: '2px 8px',
+                                  borderRadius: '999px',
+                                  background: job.serverKind === 'laptop' ? 'rgba(52, 211, 153, 0.15)' : 'rgba(121, 184, 243, 0.15)',
+                                  color: job.serverKind === 'laptop' ? 'var(--success)' : 'var(--accent-primary)',
+                                }}
+                              >
+                                {job.serverKind === 'laptop' ? '💻 Laptop Tunnel' : '☁️ Render Cloud'}
+                              </span>
+                            </div>
                             <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '2px' }}>
                               {job.stageMessage}
                             </div>
@@ -645,7 +897,7 @@ const UploadPage: React.FC = () => {
                                 className="btn-secondary btn-small"
                                 disabled={busyJobId === job.id}
                                 onClick={() =>
-                                  isPaused ? void handleResumeJob(job.id) : void handlePauseJob(job.id)
+                                  isPaused ? void handleResumeJob(job) : void handlePauseJob(job)
                                 }
                               >
                                 {isPaused ? '▶ Resume' : '⏸ Pause'}
@@ -655,19 +907,11 @@ const UploadPage: React.FC = () => {
                                 className="btn-secondary btn-small"
                                 style={{ color: 'var(--error)' }}
                                 disabled={busyJobId === job.id}
-                                onClick={() => void handleCancelJob(job.id)}
+                                onClick={() => void handleCancelJob(job)}
                               >
                                 ✕ Cancel
                               </button>
                             </div>
-                          ) : job.status === 'completed' ? (
-                            <button
-                              type="button"
-                              className="btn-primary btn-small"
-                              onClick={() => navigate('/')}
-                            >
-                              View in Library →
-                            </button>
                           ) : null}
                         </div>
 
@@ -687,8 +931,6 @@ const UploadPage: React.FC = () => {
                               background:
                                 job.status === 'error'
                                   ? 'var(--error)'
-                                  : job.status === 'completed'
-                                  ? 'var(--success)'
                                   : isPaused
                                   ? 'var(--warning)'
                                   : 'var(--accent-gradient)',
@@ -747,17 +989,6 @@ const UploadPage: React.FC = () => {
                           {job.status === 'metadata' && (
                             <span>Connecting to torrent swarm... • Saved on server: {formatBytes(job.serverDiskBytes)}</span>
                           )}
-                          {job.status === 'completed' && (
-                            <span style={{ color: 'var(--success)' }}>
-                              ✓ Saved to Google Drive ({formatBytes(job.totalBytes)}) • Server temp cleaned (0 B)
-                            </span>
-                          )}
-                          {job.status === 'cancelled' && (
-                            <span>Cancelled • All server temp & Drive partial data removed (0 B)</span>
-                          )}
-                          {job.status === 'error' && (
-                            <span style={{ color: 'var(--error)' }}>Error: {job.error}</span>
-                          )}
                         </div>
                       </div>
                     );
@@ -767,7 +998,7 @@ const UploadPage: React.FC = () => {
             )}
           </>
         ) : (
-          /* Direct Local File Upload Tab (chunked, pausable, auto-resumes on network recovery, clean cancel) */
+          /* Direct Local File Upload Tab */
           <form className="admin-form" onSubmit={handleDirectUpload}>
             <div className="form-group">
               <label htmlFor="direct-video-file">Select Video File (.mp4, .mkv, .mov, .webm)</label>
@@ -916,7 +1147,7 @@ const UploadPage: React.FC = () => {
           </form>
         )}
 
-        {/* Persistent Transfer History (stored locally across Render sleeps & reloads) */}
+        {/* Persistent Transfer History */}
         {history.length > 0 && (
           <div className="generated-section" style={{ marginTop: '24px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
@@ -959,7 +1190,13 @@ const UploadPage: React.FC = () => {
                         <span style={{ color: 'var(--error)' }}>Failed: {item.error || 'Unknown error'}</span>
                       )}
                       {item.totalBytes > 0 ? ` • ${formatBytes(item.totalBytes)}` : ''}
-                      {` • ${item.source === 'direct' ? 'Direct' : 'Cloud'}`}
+                      {` • ${
+                        item.source === 'laptop'
+                          ? 'Laptop'
+                          : item.source === 'direct'
+                          ? 'Direct'
+                          : 'Render'
+                      }`}
                       {` • ${new Date(item.finishedAt).toLocaleString()}`}
                     </div>
                   </div>

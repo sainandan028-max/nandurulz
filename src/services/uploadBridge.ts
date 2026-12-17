@@ -1,5 +1,8 @@
 import appConfig from '../config/appConfig';
 
+export type BridgeMode = 'auto' | 'laptop' | 'render';
+export type BridgeKind = 'laptop' | 'render';
+
 export interface UploadJob {
   id: string;
   status: 'metadata' | 'downloading' | 'uploading' | 'paused' | 'completed' | 'error' | 'cancelled';
@@ -20,6 +23,9 @@ export interface UploadJob {
   error: string | null;
   createdAt: number;
   updatedAt: number;
+  // Client-side routing metadata so each job talks to its owning server
+  serverUrl?: string;
+  serverKind?: BridgeKind;
 }
 
 export interface BridgeHealth {
@@ -28,6 +34,7 @@ export interface BridgeHealth {
   requiresSecret: boolean;
   activeJobs: number;
   totalServerDiskBytes: number;
+  laptopTunnelUrl?: string | null;
 }
 
 export interface JobsListResponse {
@@ -35,12 +42,38 @@ export interface JobsListResponse {
   totalServerDiskBytes: number;
 }
 
-const BRIDGE_URL_KEY = 'nandurules_uploadBridgeUrl';
+export interface TrackedJobRef {
+  id: string;
+  serverUrl: string;
+  serverKind: BridgeKind;
+  fileName?: string;
+  magnetUri?: string;
+  torrentBase64?: string;
+  customTitle?: string;
+  folderId?: string;
+}
+
+export interface EngineProbeResult {
+  laptopUrl: string;
+  laptopOnline: boolean;
+  laptopHealth: BridgeHealth | null;
+  renderUrl: string;
+  renderOnline: boolean;
+  renderHealth: BridgeHealth | null;
+  activeKind: BridgeKind;
+  activeUrl: string;
+}
+
+const LEGACY_BRIDGE_URL_KEY = 'nandurules_uploadBridgeUrl';
+const RENDER_URL_KEY = 'nandurules_renderBridgeUrl';
+const LAPTOP_URL_KEY = 'nandurules_laptopBridgeUrl';
+const BRIDGE_MODE_KEY = 'nandurules_bridgeMode';
 const BRIDGE_SECRET_KEY = 'nandurules_uploadBridgeSecret';
 const ACTIVE_UPLOAD_FLAG_KEY = 'nandurules_hasActiveUpload';
+const ACTIVE_JOB_REFS_KEY = 'nandurules_activeJobRefs';
 const TRANSFER_HISTORY_KEY = 'nandurules_transferHistory';
 const MAX_HISTORY_ITEMS = 30;
-const DIRECT_CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB chunks for browser resumable upload
+const DIRECT_CHUNK_SIZE = 16 * 1024 * 1024;
 
 export interface TransferHistoryItem {
   id: string;
@@ -49,7 +82,7 @@ export interface TransferHistoryItem {
   totalBytes: number;
   driveFileId: string | null;
   error: string | null;
-  source: 'cloud' | 'render' | 'direct';
+  source: 'laptop' | 'render' | 'cloud' | 'direct';
   finishedAt: number;
 }
 
@@ -86,21 +119,43 @@ export function clearTransferHistory(): void {
   window.dispatchEvent(new CustomEvent('transfer-history-updated'));
 }
 
-export function getSavedBridgeUrl(): string {
-  const stored = (localStorage.getItem(BRIDGE_URL_KEY) || '').trim();
-  const builtIn = (appConfig.uploadBridgeUrl || '').trim();
-  if (!stored || stored.endsWith('.hf.space')) {
-    if (stored && builtIn) {
-      localStorage.setItem(BRIDGE_URL_KEY, builtIn);
-    }
-    return builtIn;
-  }
-  return stored;
+export function getSavedBridgeMode(): BridgeMode {
+  const raw = localStorage.getItem(BRIDGE_MODE_KEY);
+  if (raw === 'auto' || raw === 'laptop' || raw === 'render') return raw;
+  return 'auto';
 }
 
-export function saveBridgeUrl(url: string): string {
+export function saveBridgeMode(mode: BridgeMode): void {
+  localStorage.setItem(BRIDGE_MODE_KEY, mode);
+}
+
+export function getSavedRenderUrl(): string {
+  const stored = (localStorage.getItem(RENDER_URL_KEY) || localStorage.getItem(LEGACY_BRIDGE_URL_KEY) || '').trim();
+  const builtIn = (appConfig.uploadBridgeUrl || 'https://nandurulz.onrender.com').trim().replace(/\/+$/, '');
+  if (!stored || stored.endsWith('.hf.space')) {
+    return builtIn;
+  }
+  return stored.replace(/\/+$/, '');
+}
+
+export function saveRenderUrl(url: string): string {
   const normalized = url.trim().replace(/\/+$/, '');
-  localStorage.setItem(BRIDGE_URL_KEY, normalized);
+  localStorage.setItem(RENDER_URL_KEY, normalized);
+  return normalized;
+}
+
+export function getSavedLaptopUrl(): string {
+  const stored = (localStorage.getItem(LAPTOP_URL_KEY) || appConfig.laptopTunnelUrl || '').trim();
+  return stored.replace(/\/+$/, '');
+}
+
+export function saveLaptopUrl(url: string): string {
+  const normalized = url.trim().replace(/\/+$/, '');
+  if (normalized) {
+    localStorage.setItem(LAPTOP_URL_KEY, normalized);
+  } else {
+    localStorage.removeItem(LAPTOP_URL_KEY);
+  }
   return normalized;
 }
 
@@ -110,6 +165,39 @@ export function getSavedBridgeSecret(): string {
 
 export function saveBridgeSecret(secret: string): void {
   localStorage.setItem(BRIDGE_SECRET_KEY, secret);
+}
+
+export function getTrackedJobRefs(): TrackedJobRef[] {
+  try {
+    const raw = localStorage.getItem(ACTIVE_JOB_REFS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((r): r is TrackedJobRef => Boolean(r && r.id && r.serverUrl));
+  } catch {
+    return [];
+  }
+}
+
+export function saveTrackedJobRefs(refs: TrackedJobRef[]): void {
+  try {
+    localStorage.setItem(ACTIVE_JOB_REFS_KEY, JSON.stringify(refs));
+  } catch {
+    // Ignore storage errors
+  }
+  setActiveUploadFlag(refs.length > 0);
+}
+
+export function upsertTrackedJobRef(ref: TrackedJobRef): void {
+  const current = getTrackedJobRefs();
+  const next = [ref, ...current.filter((r) => r.id !== ref.id)];
+  saveTrackedJobRefs(next);
+}
+
+export function removeTrackedJobRef(jobId: string): void {
+  const current = getTrackedJobRefs();
+  const next = current.filter((r) => r.id !== jobId);
+  saveTrackedJobRefs(next);
 }
 
 export function setActiveUploadFlag(active: boolean): void {
@@ -122,7 +210,7 @@ export function setActiveUploadFlag(active: boolean): void {
 }
 
 export function hasActiveUploadFlag(): boolean {
-  return localStorage.getItem(ACTIVE_UPLOAD_FLAG_KEY) === '1';
+  return localStorage.getItem(ACTIVE_UPLOAD_FLAG_KEY) === '1' || getTrackedJobRefs().length > 0;
 }
 
 export function isJobInProgress(job: UploadJob): boolean {
@@ -140,6 +228,27 @@ function buildHeaders(secret?: string): Record<string, string> {
 }
 
 /**
+ * Quick non-blocking /health probe with short timeout.
+ */
+export async function probeBridgeHealth(baseUrl: string, timeoutMs = 3500): Promise<BridgeHealth | null> {
+  const url = baseUrl.trim().replace(/\/+$/, '');
+  if (!url) return null;
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${url}/health`, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = (await res.json()) as BridgeHealth;
+    return data?.ok ? data : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Wakes up a sleeping Render free-tier server by polling /health with retries.
  */
 export async function wakeBridgeServer(
@@ -148,7 +257,7 @@ export async function wakeBridgeServer(
 ): Promise<BridgeHealth> {
   const url = baseUrl.trim().replace(/\/+$/, '');
   if (!url) {
-    throw new Error('Please enter your Cloud Upload Server URL first.');
+    throw new Error('Server URL is empty.');
   }
 
   const maxAttempts = 6;
@@ -159,15 +268,13 @@ export async function wakeBridgeServer(
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 12000);
     try {
-      const response = await fetch(`${url}/health`, {
-        signal: controller.signal,
-      });
+      const response = await fetch(`${url}/health`, { signal: controller.signal });
       if (!response.ok) {
         throw new Error(`Server responded with ${response.status}`);
       }
       return (await response.json()) as BridgeHealth;
     } catch (err) {
-      lastError = err instanceof Error ? err : new Error('Could not reach cloud upload server.');
+      lastError = err instanceof Error ? err : new Error('Could not reach upload server.');
       if (attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 3000));
       }
@@ -176,11 +283,79 @@ export async function wakeBridgeServer(
     }
   }
 
-  throw lastError || new Error('Cloud upload server did not respond in time.');
+  throw lastError || new Error('Upload server did not respond in time.');
+}
+
+/**
+ * Routing Engine: Probes Laptop Tunnel + Render Cloud (including auto-discovery of
+ * active Laptop Tunnel registered on Render) and resolves the optimal server target.
+ */
+export async function probeAndResolveRouting(params: {
+  mode: BridgeMode;
+  laptopUrl: string;
+  renderUrl: string;
+}): Promise<EngineProbeResult> {
+  let effectiveLaptopUrl = params.laptopUrl.trim().replace(/\/+$/, '');
+  const cleanRenderUrl = params.renderUrl.trim().replace(/\/+$/, '');
+
+  const [initialLaptopHealth, renderHealth] = await Promise.all([
+    effectiveLaptopUrl ? probeBridgeHealth(effectiveLaptopUrl, 3000) : Promise.resolve(null),
+    cleanRenderUrl ? probeBridgeHealth(cleanRenderUrl, 4500) : Promise.resolve(null),
+  ]);
+
+  let laptopHealth = initialLaptopHealth;
+  let laptopOnline = Boolean(laptopHealth);
+
+  // If Render knows a fresher registered laptop tunnel URL, test and adopt it automatically!
+  const discovered = renderHealth?.laptopTunnelUrl?.trim().replace(/\/+$/, '');
+  if (!laptopOnline && discovered && discovered !== effectiveLaptopUrl) {
+    const discoveredHealth = await probeBridgeHealth(discovered, 3000);
+    if (discoveredHealth) {
+      effectiveLaptopUrl = saveLaptopUrl(discovered);
+      laptopHealth = discoveredHealth;
+      laptopOnline = true;
+    }
+  } else if (discovered && discovered !== effectiveLaptopUrl && !laptopOnline) {
+    effectiveLaptopUrl = saveLaptopUrl(discovered);
+  }
+
+  const renderOnline = Boolean(renderHealth);
+
+  let activeKind: BridgeKind;
+  let activeUrl: string;
+
+  if (params.mode === 'laptop') {
+    activeKind = 'laptop';
+    activeUrl = effectiveLaptopUrl;
+  } else if (params.mode === 'render') {
+    activeKind = 'render';
+    activeUrl = cleanRenderUrl;
+  } else {
+    // Auto mode: prefer Laptop Tunnel whenever online, otherwise Render Cloud
+    if (laptopOnline && effectiveLaptopUrl) {
+      activeKind = 'laptop';
+      activeUrl = effectiveLaptopUrl;
+    } else {
+      activeKind = 'render';
+      activeUrl = cleanRenderUrl;
+    }
+  }
+
+  return {
+    laptopUrl: effectiveLaptopUrl,
+    laptopOnline,
+    laptopHealth,
+    renderUrl: cleanRenderUrl,
+    renderOnline,
+    renderHealth,
+    activeKind,
+    activeUrl,
+  };
 }
 
 export async function createTorrentUploadJob(params: {
   baseUrl: string;
+  serverKind: BridgeKind;
   secret?: string;
   magnetUri?: string;
   torrentBase64?: string;
@@ -205,51 +380,92 @@ export async function createTorrentUploadJob(params: {
   if (!response.ok) {
     throw new Error(data.error || `Upload server error (${response.status})`);
   }
-  setActiveUploadFlag(true);
-  return data.job as UploadJob;
+
+  const job: UploadJob = {
+    ...(data.job as UploadJob),
+    serverUrl: url,
+    serverKind: params.serverKind,
+  };
+
+  upsertTrackedJobRef({
+    id: job.id,
+    serverUrl: url,
+    serverKind: params.serverKind,
+    fileName: job.fileName,
+    magnetUri: params.magnetUri,
+    torrentBase64: params.torrentBase64,
+    customTitle: params.customTitle,
+    folderId: params.folderId,
+  });
+
+  return job;
 }
 
 export async function fetchTorrentJobStatus(
   baseUrl: string,
   jobId: string,
-  secret?: string
+  secret?: string,
+  serverKind?: BridgeKind
 ): Promise<{ job: UploadJob; totalServerDiskBytes: number }> {
   const url = baseUrl.trim().replace(/\/+$/, '');
-  const response = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}`, {
-    headers: buildHeaders(secret),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error || `Failed to fetch job (${response.status})`);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 7000);
+  try {
+    const response = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}`, {
+      headers: buildHeaders(secret),
+      signal: controller.signal,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const err = new Error(data.error || `Failed to fetch job (${response.status})`) as Error & { status?: number };
+      err.status = response.status;
+      throw err;
+    }
+    return {
+      job: {
+        ...(data.job as UploadJob),
+        serverUrl: url,
+        serverKind,
+      },
+      totalServerDiskBytes: Number(data.totalServerDiskBytes || 0),
+    };
+  } finally {
+    clearTimeout(timer);
   }
-  return {
-    job: data.job as UploadJob,
-    totalServerDiskBytes: Number(data.totalServerDiskBytes || 0),
-  };
 }
 
 export async function listTorrentJobs(
   baseUrl: string,
-  secret?: string
+  secret?: string,
+  serverKind?: BridgeKind
 ): Promise<JobsListResponse> {
   const url = baseUrl.trim().replace(/\/+$/, '');
-  const response = await fetch(`${url}/api/jobs`, {
-    headers: buildHeaders(secret),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error || `Failed to list jobs (${response.status})`);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch(`${url}/api/jobs`, {
+      headers: buildHeaders(secret),
+      signal: controller.signal,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || `Failed to list jobs (${response.status})`);
+    }
+    const rawList = Array.isArray(data.jobs) ? (data.jobs.filter(Boolean) as UploadJob[]) : [];
+    return {
+      jobs: rawList.map((j) => ({ ...j, serverUrl: url, serverKind })),
+      totalServerDiskBytes: Number(data.totalServerDiskBytes || 0),
+    };
+  } finally {
+    clearTimeout(timer);
   }
-  return {
-    jobs: Array.isArray(data.jobs) ? (data.jobs.filter(Boolean) as UploadJob[]) : [],
-    totalServerDiskBytes: Number(data.totalServerDiskBytes || 0),
-  };
 }
 
 export async function pauseTorrentJob(
   baseUrl: string,
   jobId: string,
-  secret?: string
+  secret?: string,
+  serverKind?: BridgeKind
 ): Promise<UploadJob> {
   const url = baseUrl.trim().replace(/\/+$/, '');
   const response = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}/pause`, {
@@ -260,14 +476,15 @@ export async function pauseTorrentJob(
   if (!response.ok) {
     throw new Error(data.error || `Failed to pause job (${response.status})`);
   }
-  return data.job as UploadJob;
+  return { ...(data.job as UploadJob), serverUrl: url, serverKind };
 }
 
 export async function resumeTorrentJob(
   baseUrl: string,
   jobId: string,
   accessToken?: string | null,
-  secret?: string
+  secret?: string,
+  serverKind?: BridgeKind
 ): Promise<UploadJob> {
   const url = baseUrl.trim().replace(/\/+$/, '');
   const response = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}/resume`, {
@@ -280,13 +497,14 @@ export async function resumeTorrentJob(
     throw new Error(data.error || `Failed to resume job (${response.status})`);
   }
   setActiveUploadFlag(true);
-  return data.job as UploadJob;
+  return { ...(data.job as UploadJob), serverUrl: url, serverKind };
 }
 
 export async function cancelTorrentJob(
   baseUrl: string,
   jobId: string,
-  secret?: string
+  secret?: string,
+  serverKind?: BridgeKind
 ): Promise<UploadJob> {
   const url = baseUrl.trim().replace(/\/+$/, '');
   const response = await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}`, {
@@ -297,14 +515,15 @@ export async function cancelTorrentJob(
   if (!response.ok) {
     throw new Error(data.error || `Failed to cancel job (${response.status})`);
   }
-  return data.job as UploadJob;
+  return { ...(data.job as UploadJob), serverUrl: url, serverKind };
 }
 
 export async function updateJobAccessToken(
   baseUrl: string,
   jobId: string,
   accessToken: string,
-  secret?: string
+  secret?: string,
+  serverKind?: BridgeKind
 ): Promise<UploadJob | null> {
   const url = baseUrl.trim().replace(/\/+$/, '');
   try {
@@ -315,7 +534,7 @@ export async function updateJobAccessToken(
     });
     if (!res.ok) return null;
     const data = await res.json().catch(() => ({}));
-    return (data.job as UploadJob) || null;
+    return data.job ? { ...(data.job as UploadJob), serverUrl: url, serverKind } : null;
   } catch {
     return null;
   }
@@ -334,7 +553,7 @@ export interface DirectUploadState {
 }
 
 /**
- * Resumable chunked local-file uploader to Google Drive (no Render needed).
+ * Resumable chunked local-file uploader to Google Drive (no server needed).
  * Supports Pause, instant Resume, auto-pause/resume on network drop, and clean Drive session abort on Cancel.
  */
 export class DirectResumableUploader {

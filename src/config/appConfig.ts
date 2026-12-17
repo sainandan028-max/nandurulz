@@ -18,8 +18,11 @@ const appConfig: AppConfig = {
   // TMDB API Key for automatic high-res movie posters (optional)
   tmdbApiKey: '06260fb32ec4ee1fa7b8cf630cd08cb1',
 
-  // Built-in cloud backend URL for torrent-to-Drive uploads (can be overridden in the Upload UI)
+  // Built-in Render fallback server URL for torrent-to-Drive uploads
   uploadBridgeUrl: 'https://nandurulz.onrender.com',
+
+  // Optional default Laptop Tunnel URL (auto-discovered via Render when start-tunnel.bat is running)
+  laptopTunnelUrl: '',
 
   // Display name for your movie library
   siteName: 'NanduRulz',

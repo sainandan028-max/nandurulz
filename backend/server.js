@@ -102,6 +102,22 @@ async function hasInternetConnectivity() {
 /** @type {Map<string, any>} */
 const jobs = new Map();
 
+// Ephemeral registry for the user's laptop tunnel URL (auto-expires after 5 min without heartbeat)
+const TUNNEL_TTL_MS = 5 * 60 * 1000;
+let registeredTunnel = {
+  url: '',
+  updatedAt: 0,
+};
+
+function getActiveLaptopTunnel() {
+  if (!registeredTunnel.url) return null;
+  if (Date.now() - registeredTunnel.updatedAt > TUNNEL_TTL_MS) {
+    registeredTunnel = { url: '', updatedAt: 0 };
+    return null;
+  }
+  return registeredTunnel.url;
+}
+
 // Self-keepalive ONLY while a job is actively downloading or uploading on Render,
 // so closing Chrome won't let Render sleep mid-transfer. Stops immediately when idle/paused.
 let keepaliveInterval = null;
@@ -609,7 +625,29 @@ app.get('/health', async (_req, res) => {
     requiresSecret: Boolean(UPLOAD_SECRET),
     activeJobs: activeCount,
     totalServerDiskBytes,
+    laptopTunnelUrl: getActiveLaptopTunnel(),
   });
+});
+
+app.get('/api/tunnel', (_req, res) => {
+  res.json({
+    laptopTunnelUrl: getActiveLaptopTunnel(),
+    updatedAt: registeredTunnel.updatedAt || null,
+  });
+});
+
+app.post('/api/tunnel/register', requireSecret, (req, res) => {
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim().replace(/\/+$/, '') : '';
+  if (!rawUrl || !/^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?(\/.*)?$/.test(rawUrl)) {
+    return res.status(400).json({ error: 'Valid http(s) tunnel URL is required.' });
+  }
+  registeredTunnel = { url: rawUrl, updatedAt: Date.now() };
+  return res.json({ ok: true, laptopTunnelUrl: registeredTunnel.url });
+});
+
+app.delete('/api/tunnel/register', requireSecret, (_req, res) => {
+  registeredTunnel = { url: '', updatedAt: 0 };
+  return res.json({ ok: true });
 });
 
 app.get('/api/jobs', requireSecret, async (_req, res) => {
