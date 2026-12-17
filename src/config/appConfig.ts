@@ -19,7 +19,7 @@ const appConfig: AppConfig = {
   tmdbApiKey: '06260fb32ec4ee1fa7b8cf630cd08cb1',
 
   // Built-in cloud backend URL for torrent-to-Drive uploads (can be overridden in the Upload UI)
-  uploadBridgeUrl: 'https://jaisriramnandu-nandurulz-bridge.hf.space',
+  uploadBridgeUrl: 'https://nandurulz.onrender.com',
 
   // Display name for your movie library
   siteName: 'NanduRulz',

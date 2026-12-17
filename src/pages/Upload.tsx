@@ -55,6 +55,8 @@ const UploadPage: React.FC = () => {
 
   // Jobs list (active only) & persistent history
   const [jobs, setJobs] = useState<UploadJob[]>([]);
+  const jobsRef = useRef<UploadJob[]>([]);
+  jobsRef.current = jobs;
   const [history, setHistory] = useState<TransferHistoryItem[]>(getTransferHistory);
   const [justCompletedTitle, setJustCompletedTitle] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
@@ -217,10 +219,10 @@ const UploadPage: React.FC = () => {
     };
   }, [hasLiveJobs, bridgeUrl, bridgeSecret, refreshQueueFromServer]);
 
-  // Keep running/auth-paused Render jobs synced whenever Google OAuth token silently refreshes
+  // Keep running/auth-paused cloud jobs synced only when accessToken itself changes (never depend on jobs to avoid update loops)
   useEffect(() => {
     if (!accessToken || !hasUploadAccess || !bridgeUrl) return;
-    const active = jobs.filter(isJobInProgress);
+    const active = jobsRef.current.filter(isJobInProgress);
     for (const job of active) {
       void updateJobAccessToken(bridgeUrl, job.id, accessToken, bridgeSecret).then((updated) => {
         if (updated) {
@@ -228,7 +230,7 @@ const UploadPage: React.FC = () => {
         }
       });
     }
-  }, [accessToken, hasUploadAccess, bridgeUrl, bridgeSecret, jobs]);
+  }, [accessToken, hasUploadAccess, bridgeUrl, bridgeSecret]);
 
   const handleTorrentFilePick = (file: File | null) => {
     if (!file) return;
@@ -483,7 +485,7 @@ const UploadPage: React.FC = () => {
                   <input
                     id="bridge-url"
                     type="url"
-                    placeholder="https://jaisriramnandu-nandurulz-bridge.hf.space"
+                    placeholder="https://nandurulz.onrender.com"
                     value={bridgeUrl}
                     onChange={(e) => {
                       setBridgeUrl(e.target.value);

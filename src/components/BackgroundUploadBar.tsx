@@ -27,6 +27,8 @@ const BackgroundUploadBar: React.FC = () => {
 
   const [enabled, setEnabled] = useState<boolean>(hasActiveUploadFlag);
   const [jobs, setJobs] = useState<UploadJob[]>([]);
+  const jobsRef = useRef<UploadJob[]>([]);
+  jobsRef.current = jobs;
   const [completedBanner, setCompletedBanner] = useState<UploadJob | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const failedPollCountRef = useRef<number>(0);
@@ -124,18 +126,20 @@ const BackgroundUploadBar: React.FC = () => {
     };
   }, [enabled, syncJobs]);
 
-  // If a running/auth-paused job exists and accessToken silently refreshed, push fresh token to Render
+  // If a running/auth-paused job exists and accessToken silently refreshed, push fresh token
   useEffect(() => {
-    if (!accessToken || jobs.length === 0) return;
+    if (!accessToken) return;
+    const currentJobs = jobsRef.current;
+    if (currentJobs.length === 0) return;
     const bridgeUrl = getSavedBridgeUrl();
     const secret = getSavedBridgeSecret();
     if (!bridgeUrl) return;
-    for (const job of jobs) {
+    for (const job of currentJobs) {
       if (job.pausedReason === 'auth' || isJobInProgress(job)) {
         void updateJobAccessToken(bridgeUrl, job.id, accessToken, secret);
       }
     }
-  }, [accessToken, jobs]);
+  }, [accessToken]);
 
   // On /upload, the full page already renders the queue controls
   if (location.pathname === '/upload') return null;

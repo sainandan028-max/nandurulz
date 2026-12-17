@@ -58,7 +58,11 @@ export function getTransferHistory(): TransferHistoryItem[] {
     const raw = localStorage.getItem(TRANSFER_HISTORY_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is TransferHistoryItem =>
+        Boolean(x) && typeof x === 'object' && typeof x.fileName === 'string' && typeof x.id === 'string'
+    );
   } catch {
     return [];
   }
@@ -85,9 +89,9 @@ export function clearTransferHistory(): void {
 export function getSavedBridgeUrl(): string {
   const stored = (localStorage.getItem(BRIDGE_URL_KEY) || '').trim();
   const builtIn = (appConfig.uploadBridgeUrl || '').trim();
-  // Auto-upgrade legacy default Render URL to current built-in cloud server URL
-  if (!stored || stored === 'https://nandurulz.onrender.com') {
-    if (stored === 'https://nandurulz.onrender.com' && builtIn) {
+  // Auto-switch away from paused HF Space URL back to the working Render server
+  if (!stored || stored === 'https://jaisriramnandu-nandurulz-bridge.hf.space') {
+    if (stored && builtIn) {
       localStorage.setItem(BRIDGE_URL_KEY, builtIn);
     }
     return builtIn;
@@ -123,7 +127,7 @@ export function hasActiveUploadFlag(): boolean {
 }
 
 export function isJobInProgress(job: UploadJob): boolean {
-  return ['metadata', 'downloading', 'uploading', 'paused'].includes(job.status);
+  return Boolean(job) && ['metadata', 'downloading', 'uploading', 'paused'].includes(job.status);
 }
 
 function buildHeaders(secret?: string): Record<string, string> {
@@ -238,7 +242,7 @@ export async function listTorrentJobs(
     throw new Error(data.error || `Failed to list jobs (${response.status})`);
   }
   return {
-    jobs: (data.jobs || []) as UploadJob[],
+    jobs: Array.isArray(data.jobs) ? (data.jobs.filter(Boolean) as UploadJob[]) : [],
     totalServerDiskBytes: Number(data.totalServerDiskBytes || 0),
   };
 }

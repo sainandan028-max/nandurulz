@@ -5,19 +5,22 @@ import MoviePage from './pages/Movie';
 import AdminHelper from './pages/AdminHelper';
 import UploadPage from './pages/Upload';
 import BackgroundUploadBar from './components/BackgroundUploadBar';
+import ErrorBoundary from './components/ErrorBoundary';
 import { AuthProvider } from './contexts/AuthContext';
 
 const App: React.FC = () => {
   return (
     <AuthProvider>
       <HashRouter>
-        <Routes>
-          <Route path="/" element={<Home />} />
-          <Route path="/movie/:movieId" element={<MoviePage />} />
-          <Route path="/upload" element={<UploadPage />} />
-          <Route path="/admin-helper" element={<AdminHelper />} />
-        </Routes>
-        <BackgroundUploadBar />
+        <ErrorBoundary>
+          <Routes>
+            <Route path="/" element={<Home />} />
+            <Route path="/movie/:movieId" element={<MoviePage />} />
+            <Route path="/upload" element={<UploadPage />} />
+            <Route path="/admin-helper" element={<AdminHelper />} />
+          </Routes>
+          <BackgroundUploadBar />
+        </ErrorBoundary>
       </HashRouter>
     </AuthProvider>
   );
