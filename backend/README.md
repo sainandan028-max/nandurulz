@@ -17,3 +17,9 @@ All browsing, poster fetching, and movie playback stay 100% static on GitHub Pag
    - `UPLOAD_SECRET`: A PIN/password so only you can start torrent jobs on your Render URL.
    - `ALLOWED_ORIGINS`: Your GitHub Pages origin (or `*`).
 5. Copy the Render service URL (e.g., `https://nandurules-bridge.onrender.com`) and paste it into the **Upload** page in NanduRulz (or set `uploadBridgeUrl` in `src/config/appConfig.ts`).
+
+## Option B: Run Locally at Full Speed via Tunnel (Windows)
+
+1. Double-click `start-tunnel.bat` (or run `.\start-tunnel.ps1` in PowerShell — uses Windows built-in `ssh` + `localhost.run`, zero extra setup).
+2. It starts the local server on port `8787`, opens an `https://....lhr.life` HTTPS tunnel, verifies `/health`, and copies the URL to your clipboard automatically.
+3. Paste that URL into **Cloud Upload Server URL** in NanduRulz's **Upload** page and click **Test & Connect**.
