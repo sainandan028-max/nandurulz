@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Continue'
 $BackendDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $BackendDir
 
