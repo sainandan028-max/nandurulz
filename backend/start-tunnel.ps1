@@ -6,27 +6,9 @@ $pidFile = Join-Path $BackendDir '.tunnel-daemon.pid'
 $logFile = Join-Path $BackendDir '.tunnel-daemon.log'
 $sshOut = Join-Path $BackendDir '.tunnel-out.log'
 $sshErr = Join-Path $BackendDir '.tunnel-err.log'
+$activeUrlFile = Join-Path $BackendDir '.tunnel-active-url'
 
-# Single-instance guard using system Mutex (reliable even if two instances start simultaneously)
-$createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, "Local\NanduRulzUploadBridgeDaemon", [ref]$createdNew)
-if (-not $createdNew) {
-  Write-Host "NanduRulz Upload Bridge is already running in the background."
-  exit 0
-}
-Set-Content -Path $pidFile -Value $PID
-
-function Write-Log([string]$msg) {
-  $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg"
-  Add-Content -Path $logFile -Value $line -ErrorAction SilentlyContinue
-}
-
-# Keep daemon log small
-if ((Test-Path $logFile) -and (Get-Item $logFile).Length -gt 524288) {
-  Clear-Content $logFile -ErrorAction SilentlyContinue
-}
-
-# Load optional .env values
+# Load optional .env values early so single-instance checks know $renderUrl
 $envFile = Join-Path $BackendDir '.env'
 $uploadSecret = $env:UPLOAD_SECRET
 $renderUrl = if ($env:RENDER_BRIDGE_URL) { $env:RENDER_BRIDGE_URL.TrimEnd('/') } else { 'https://nandurulz.onrender.com' }
@@ -40,6 +22,75 @@ if (Test-Path $envFile) {
       if ($k -eq 'RENDER_BRIDGE_URL' -and $v) { $renderUrl = $v.TrimEnd('/') }
     }
   }
+}
+
+function Copy-TunnelUrlToClipboard([string]$url) {
+  if (-not $url) { return }
+  try {
+    Set-Clipboard -Value $url
+  } catch {
+    try {
+      $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/c <nul set /p `"$url`" | clip" -WindowStyle Hidden -PassThru
+      $null = $p.WaitForExit(3000)
+    } catch {}
+  }
+}
+
+function Get-ExistingTunnelUrl() {
+  if (Test-Path $activeUrlFile) {
+    $u = (Get-Content $activeUrlFile -Raw -ErrorAction SilentlyContinue)
+    if ($u) {
+      $u = $u.Trim()
+      if ($u -match '^https://[a-zA-Z0-9.-]+\.lhr\.life$') { return $u }
+    }
+  }
+  try {
+    $h = Invoke-RestMethod -Uri "$renderUrl/health" -TimeoutSec 5
+    if ($h -and $h.laptopTunnelUrl) { return ($h.laptopTunnelUrl).Trim() }
+  } catch {}
+  foreach ($f in @($sshOut, $sshErr)) {
+    if (Test-Path $f) {
+      $raw = Get-Content $f -Raw -ErrorAction SilentlyContinue
+      $all = [regex]::Matches($raw, 'https://[a-zA-Z0-9.-]+\.lhr\.life')
+      if ($all.Count -gt 0) {
+        return $all[$all.Count - 1].Value
+      }
+    }
+  }
+  return $null
+}
+
+# Single-instance guard: Mutex + active localhost.run SSH check so existing downloads are never disturbed
+$createdNew = $false
+$mutex = New-Object System.Threading.Mutex($true, "Local\NanduRulzUploadBridgeDaemon", [ref]$createdNew)
+$existingSsh = Get-CimInstance Win32_Process -Filter "Name = 'ssh.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'localhost\.run' -and $_.CommandLine -match '8787' } |
+  Select-Object -First 1
+
+if ((-not $createdNew) -or $existingSsh) {
+  $existingUrl = Get-ExistingTunnelUrl
+  if ($existingUrl) {
+    Set-Content -Path $activeUrlFile -Value $existingUrl -NoNewline -ErrorAction SilentlyContinue
+    Copy-TunnelUrlToClipboard $existingUrl
+    Write-Host "NanduRulz Upload Bridge is already running. Copied to clipboard: $existingUrl"
+  } else {
+    Write-Host "NanduRulz Upload Bridge is already running."
+  }
+  if ($createdNew -and $mutex) {
+    try { $mutex.ReleaseMutex() | Out-Null; $mutex.Dispose() } catch {}
+  }
+  exit 0
+}
+Set-Content -Path $pidFile -Value $PID
+
+function Write-Log([string]$msg) {
+  $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg"
+  Add-Content -Path $logFile -Value $line -ErrorAction SilentlyContinue
+}
+
+# Keep daemon log small
+if ((Test-Path $logFile) -and (Get-Item $logFile).Length -gt 524288) {
+  Clear-Content $logFile -ErrorAction SilentlyContinue
 }
 
 $sshCmd = Get-Command ssh -ErrorAction SilentlyContinue
@@ -138,6 +189,9 @@ try {
     }
 
     Write-Log "Tunnel active: $tunnelUrl"
+    Set-Content -Path $activeUrlFile -Value $tunnelUrl -NoNewline -ErrorAction SilentlyContinue
+    Copy-TunnelUrlToClipboard $tunnelUrl
+    Write-Host "NanduRulz Local Tunnel active (copied to clipboard): $tunnelUrl"
     $null = Register-TunnelWithRender $tunnelUrl
     $lastHeartbeat = [DateTime]::UtcNow
     $consecutiveHealthFails = 0
