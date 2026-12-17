@@ -1302,19 +1302,33 @@ select:focus-visible {
 
 .form-group input,
 .form-group select,
-.form-group textarea {
+.form-group textarea,
+.admin-form input,
+.admin-form select,
+.admin-form textarea {
   width: 100%;
   padding: var(--spacing-md);
   background: var(--bg-surface);
+  color: var(--text-primary);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-md);
   font-size: var(--font-size-base);
   transition: border-color var(--transition-fast);
 }
 
+.form-group input::placeholder,
+.form-group textarea::placeholder,
+.admin-form input::placeholder,
+.admin-form textarea::placeholder {
+  color: var(--text-muted);
+}
+
 .form-group input:focus,
 .form-group select:focus,
-.form-group textarea:focus {
+.form-group textarea:focus,
+.admin-form input:focus,
+.admin-form select:focus,
+.admin-form textarea:focus {
   outline: none;
   border-color: var(--accent-primary);
   box-shadow: 0 0 0 3px var(--accent-glow);

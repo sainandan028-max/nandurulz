@@ -21,8 +21,8 @@ const appConfig: AppConfig = {
   // Built-in Render fallback server URL for torrent-to-Drive uploads
   uploadBridgeUrl: 'https://nandurulz.onrender.com',
 
-  // Optional default Laptop Tunnel URL (auto-discovered via Render when start-tunnel.bat is running)
-  laptopTunnelUrl: '',
+  // Default Laptop Tunnel URL (updated automatically via Render if tunnel restarts)
+  laptopTunnelUrl: 'https://b5461c9faa94f7.app.lhr.life',
 
   // Display name for your movie library
   siteName: 'NanduRulz',

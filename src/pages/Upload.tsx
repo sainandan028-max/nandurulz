@@ -647,7 +647,7 @@ const UploadPage: React.FC = () => {
               </div>
 
               {/* 3-way Mode Selector */}
-              <div className="category-tabs" style={{ marginBottom: '16px' }}>
+              <div className="category-tabs" style={{ marginBottom: '16px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className={`category-tab ${bridgeMode === 'auto' ? 'active' : ''}`}
@@ -699,13 +699,18 @@ const UploadPage: React.FC = () => {
                   <input
                     id="laptop-url"
                     type="url"
-                    placeholder="Auto-discovered when start-tunnel.bat runs"
+                    placeholder="https://...lhr.life (auto-discovered when running)"
                     value={laptopUrl}
                     onChange={(e) => {
                       setLaptopUrl(e.target.value);
                       saveLaptopUrl(e.target.value);
                     }}
-                    style={{ fontSize: '13px', padding: '8px' }}
+                    style={{
+                      fontSize: '13px',
+                      padding: '8px 10px',
+                      background: 'var(--bg-card)',
+                      color: 'var(--text-primary)',
+                    }}
                   />
                 </div>
 
@@ -732,7 +737,12 @@ const UploadPage: React.FC = () => {
                       setRenderUrl(e.target.value);
                       saveRenderUrl(e.target.value);
                     }}
-                    style={{ fontSize: '13px', padding: '8px' }}
+                    style={{
+                      fontSize: '13px',
+                      padding: '8px 10px',
+                      background: 'var(--bg-card)',
+                      color: 'var(--text-primary)',
+                    }}
                   />
                 </div>
               </div>

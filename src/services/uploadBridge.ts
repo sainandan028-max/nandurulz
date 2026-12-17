@@ -306,17 +306,24 @@ export async function probeAndResolveRouting(params: {
   let laptopHealth = initialLaptopHealth;
   let laptopOnline = Boolean(laptopHealth);
 
-  // If Render knows a fresher registered laptop tunnel URL, test and adopt it automatically!
-  const discovered = renderHealth?.laptopTunnelUrl?.trim().replace(/\/+$/, '');
-  if (!laptopOnline && discovered && discovered !== effectiveLaptopUrl) {
-    const discoveredHealth = await probeBridgeHealth(discovered, 3000);
-    if (discoveredHealth) {
-      effectiveLaptopUrl = saveLaptopUrl(discovered);
-      laptopHealth = discoveredHealth;
+  // If saved laptop URL is offline, try Render's registered tunnel URL or bundled appConfig default
+  const candidates = [
+    renderHealth?.laptopTunnelUrl?.trim().replace(/\/+$/, ''),
+    (appConfig.laptopTunnelUrl || '').trim().replace(/\/+$/, ''),
+  ].filter((c): c is string => Boolean(c) && c !== effectiveLaptopUrl);
+
+  for (const candidate of candidates) {
+    if (laptopOnline) break;
+    const candidateHealth = await probeBridgeHealth(candidate, 3000);
+    if (candidateHealth) {
+      effectiveLaptopUrl = saveLaptopUrl(candidate);
+      laptopHealth = candidateHealth;
       laptopOnline = true;
+      break;
     }
-  } else if (discovered && discovered !== effectiveLaptopUrl && !laptopOnline) {
-    effectiveLaptopUrl = saveLaptopUrl(discovered);
+  }
+  if (!laptopOnline && !effectiveLaptopUrl && candidates.length > 0) {
+    effectiveLaptopUrl = saveLaptopUrl(candidates[0]);
   }
 
   const renderOnline = Boolean(renderHealth);

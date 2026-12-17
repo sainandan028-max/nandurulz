@@ -7,15 +7,12 @@ $logFile = Join-Path $BackendDir '.tunnel-daemon.log'
 $sshOut = Join-Path $BackendDir '.tunnel-out.log'
 $sshErr = Join-Path $BackendDir '.tunnel-err.log'
 
-# Single-instance guard: exit cleanly if another daemon is already running
-if (Test-Path $pidFile) {
-  $oldPid = (Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-  if ($oldPid -and ($oldPid -as [int])) {
-    $existing = Get-Process -Id ([int]$oldPid) -ErrorAction SilentlyContinue
-    if ($existing -and $existing.Id -ne $PID) {
-      exit 0
-    }
-  }
+# Single-instance guard using system Mutex (reliable even if two instances start simultaneously)
+$createdNew = $false
+$mutex = New-Object System.Threading.Mutex($true, "Local\NanduRulzUploadBridgeDaemon", [ref]$createdNew)
+if (-not $createdNew) {
+  Write-Host "NanduRulz Upload Bridge is already running in the background."
+  exit 0
 }
 Set-Content -Path $pidFile -Value $PID
 
@@ -143,13 +140,29 @@ try {
     Write-Log "Tunnel active: $tunnelUrl"
     $null = Register-TunnelWithRender $tunnelUrl
     $lastHeartbeat = [DateTime]::UtcNow
+    $consecutiveHealthFails = 0
 
     while (-not $sshProc.HasExited) {
       Start-Sleep -Seconds 5
       $serverProc = Ensure-LocalBridgeRunning $serverProc
-      if (([DateTime]::UtcNow - $lastHeartbeat).TotalSeconds -ge 120) {
-        if (Register-TunnelWithRender $tunnelUrl) {
-          $lastHeartbeat = [DateTime]::UtcNow
+      if (([DateTime]::UtcNow - $lastHeartbeat).TotalSeconds -ge 60) {
+        try {
+          $th = Invoke-RestMethod -Uri "$tunnelUrl/health" -TimeoutSec 6
+          if ($th.ok) {
+            $consecutiveHealthFails = 0
+            if (Register-TunnelWithRender $tunnelUrl) {
+              $lastHeartbeat = [DateTime]::UtcNow
+            }
+          } else {
+            $consecutiveHealthFails++
+          }
+        } catch {
+          $consecutiveHealthFails++
+        }
+        if ($consecutiveHealthFails -ge 2) {
+          Write-Log "Tunnel public health failed twice (502/unreachable); reconnecting..."
+          if (-not $sshProc.HasExited) { Stop-Process -Id $sshProc.Id -Force -ErrorAction SilentlyContinue }
+          break
         }
       }
     }
@@ -163,4 +176,5 @@ try {
   if ($sshProc -and -not $sshProc.HasExited) { Stop-Process -Id $sshProc.Id -Force -ErrorAction SilentlyContinue }
   if ($serverProc -and -not $serverProc.HasExited) { Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item $sshOut, $sshErr, $pidFile -ErrorAction SilentlyContinue
+  try { $mutex.ReleaseMutex() | Out-Null; $mutex.Dispose() } catch {}
 }
