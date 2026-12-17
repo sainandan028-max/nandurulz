@@ -89,8 +89,7 @@ export function clearTransferHistory(): void {
 export function getSavedBridgeUrl(): string {
   const stored = (localStorage.getItem(BRIDGE_URL_KEY) || '').trim();
   const builtIn = (appConfig.uploadBridgeUrl || '').trim();
-  // Auto-switch away from paused HF Space URL back to the working Render server
-  if (!stored || stored === 'https://jaisriramnandu-nandurulz-bridge.hf.space') {
+  if (!stored || stored.endsWith('.hf.space')) {
     if (stored && builtIn) {
       localStorage.setItem(BRIDGE_URL_KEY, builtIn);
     }
