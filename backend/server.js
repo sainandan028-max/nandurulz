@@ -26,7 +26,7 @@ const TEMP_ROOT = path.join(os.tmpdir(), 'nandurules-uploads');
 const VIDEO_EXT_RE = /\.(mp4|mkv|avi|mov|webm|m4v)$/i;
 const MAX_STORED_JOBS = 20;
 
-// Extra public trackers (HTTPS + UDP) to discover more seeders quickly on cloud containers
+// Extra public trackers (UDP + HTTPS + WSS) to discover more seeders quickly on cloud containers
 const EXTRA_PUBLIC_TRACKERS = [
   'udp://tracker.opentrackr.org:1337/announce',
   'https://tracker.tamersunion.org:443/announce',
@@ -34,6 +34,10 @@ const EXTRA_PUBLIC_TRACKERS = [
   'udp://tracker.torrent.eu.org:451/announce',
   'udp://tracker.bittor.pw:1337/announce',
   'https://tracker.gbitt.info:443/announce',
+  'udp://explodie.org:6969/announce',
+  'udp://tracker.tiny-vps.com:6969/announce',
+  'udp://open.demonii.com:1337/announce',
+  'wss://tracker.openwebtorrent.com',
 ];
 
 // Clean stale temp directories on startup (e.g., after a Render restart)
@@ -418,17 +422,19 @@ async function runTorrentJob(job, torrentSource) {
   const torrent = client.add(torrentSource, {
     path: job.tempDir,
     announce: EXTRA_PUBLIC_TRACKERS,
-    storeCacheSlots: 40,
+    storeCacheSlots: 64,
   });
   job.torrent = torrent;
 
   let stallZeroTicks = 0;
+  let tickCount = 0;
 
-  const updateProgressFromTorrent = async (targetFile) => {
+  const updateProgressFromTorrent = async (targetFile, forceDiskCheck = false) => {
     if (job.cancelled) return;
+    tickCount++;
     if (job.paused) {
       job.downloadSpeed = 0;
-      await refreshJobDiskUsage(job);
+      if (forceDiskCheck || tickCount % 3 === 0) await refreshJobDiskUsage(job);
       return;
     }
     const total = targetFile ? targetFile.length : torrent.length || 0;
@@ -440,7 +446,10 @@ async function runTorrentJob(job, torrentSource) {
     job.downloadProgress = pct;
     job.downloadSpeed = torrent.downloadSpeed || 0;
     job.numPeers = torrent.numPeers || 0;
-    await refreshJobDiskUsage(job);
+    // Scan disk only every 3s so fs.stat doesn't contend with WebTorrent on 0.1 vCPU
+    if (forceDiskCheck || tickCount % 3 === 0) {
+      await refreshJobDiskUsage(job);
+    }
     job.updatedAt = Date.now();
 
     // Detect network loss mid-torrent (speed=0 & peers=0 for 12s -> check DNS)
@@ -544,7 +553,7 @@ async function runTorrentJob(job, torrentSource) {
       if (!targetFile.done && targetFile.progress < 1) return;
 
       uploadStarted = true;
-      await updateProgressFromTorrent(targetFile);
+      await updateProgressFromTorrent(targetFile, true);
       job.downloadProgress = 100;
       job.downloadSpeed = 0;
 
