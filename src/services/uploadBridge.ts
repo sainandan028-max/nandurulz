@@ -49,7 +49,7 @@ export interface TransferHistoryItem {
   totalBytes: number;
   driveFileId: string | null;
   error: string | null;
-  source: 'render' | 'direct';
+  source: 'cloud' | 'render' | 'direct';
   finishedAt: number;
 }
 
@@ -83,7 +83,16 @@ export function clearTransferHistory(): void {
 }
 
 export function getSavedBridgeUrl(): string {
-  return (localStorage.getItem(BRIDGE_URL_KEY) || appConfig.uploadBridgeUrl || '').trim();
+  const stored = (localStorage.getItem(BRIDGE_URL_KEY) || '').trim();
+  const builtIn = (appConfig.uploadBridgeUrl || '').trim();
+  // Auto-upgrade legacy default Render URL to current built-in cloud server URL
+  if (!stored || stored === 'https://nandurulz.onrender.com') {
+    if (stored === 'https://nandurulz.onrender.com' && builtIn) {
+      localStorage.setItem(BRIDGE_URL_KEY, builtIn);
+    }
+    return builtIn;
+  }
+  return stored;
 }
 
 export function saveBridgeUrl(url: string): string {
@@ -136,10 +145,10 @@ export async function wakeBridgeServer(
 ): Promise<BridgeHealth> {
   const url = baseUrl.trim().replace(/\/+$/, '');
   if (!url) {
-    throw new Error('Please enter your Render backend URL first.');
+    throw new Error('Please enter your Cloud Upload Server URL first.');
   }
 
-  const maxAttempts = 6; // up to ~60s total for Render cold starts
+  const maxAttempts = 6;
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -155,7 +164,7 @@ export async function wakeBridgeServer(
       }
       return (await response.json()) as BridgeHealth;
     } catch (err) {
-      lastError = err instanceof Error ? err : new Error('Could not reach Render server.');
+      lastError = err instanceof Error ? err : new Error('Could not reach cloud upload server.');
       if (attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 3000));
       }
@@ -164,7 +173,7 @@ export async function wakeBridgeServer(
     }
   }
 
-  throw lastError || new Error('Render backend did not respond in time.');
+  throw lastError || new Error('Cloud upload server did not respond in time.');
 }
 
 export async function createTorrentUploadJob(params: {

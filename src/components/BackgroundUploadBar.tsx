@@ -43,7 +43,7 @@ const BackgroundUploadBar: React.FC = () => {
           totalBytes: j.totalBytes,
           driveFileId: j.driveFileId,
           error: j.error,
-          source: 'render',
+          source: 'cloud',
           finishedAt: j.updatedAt || Date.now(),
         });
       }

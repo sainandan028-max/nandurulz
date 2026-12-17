@@ -92,7 +92,7 @@ const UploadPage: React.FC = () => {
           totalBytes: j.totalBytes,
           driveFileId: j.driveFileId,
           error: j.error,
-          source: 'render',
+          source: 'cloud',
           finishedAt: j.updatedAt || Date.now(),
         });
         if (j.status === 'completed') {
@@ -127,11 +127,11 @@ const UploadPage: React.FC = () => {
     setBridgeUrl(cleanUrl);
     setFormError(null);
     setServerStatus('waking');
-    setServerStatusText('Waking up Render server (cold start can take 30–50s)...');
+    setServerStatusText('Connecting to cloud upload server...');
 
     try {
       const health = await wakeBridgeServer(cleanUrl, (attempt, max) => {
-        setServerStatusText(`Connecting to Render server (attempt ${attempt}/${max})...`);
+        setServerStatusText(`Connecting to server (attempt ${attempt}/${max})...`);
       });
       setServerStatus('ready');
       setTotalServerDiskBytes(health.totalServerDiskBytes || 0);
@@ -147,7 +147,7 @@ const UploadPage: React.FC = () => {
       }
       return cleanUrl;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to reach Render server.';
+      const msg = err instanceof Error ? err.message : 'Failed to reach upload server.';
       setServerStatus('error');
       setServerStatusText(msg);
       throw err;
@@ -180,7 +180,7 @@ const UploadPage: React.FC = () => {
     void refreshQueueFromServer(saved, getSavedBridgeSecret())
       .then(() => {
         setServerStatus('ready');
-        setServerStatusText('Connected to Render upload bridge');
+        setServerStatusText('Connected to cloud upload server');
       })
       .catch(() => {
         // Server may be sleeping; user can wake on demand or click Wake / Test Server
@@ -342,7 +342,7 @@ const UploadPage: React.FC = () => {
             totalBytes: target.totalBytes,
             driveFileId: null,
             error: null,
-            source: 'render',
+            source: 'cloud',
             finishedAt: Date.now(),
           })
         );
@@ -415,7 +415,7 @@ const UploadPage: React.FC = () => {
         </button>
         <h1 className="admin-title">Upload Movies to Drive</h1>
         <p className="admin-subtitle">
-          Magnet uploads run on your Render server even if you close Chrome; local file uploads run directly from this browser.
+          Paste a magnet link to download in the cloud and save directly to Google Drive, or upload a video file from this device.
         </p>
       </header>
 
@@ -424,7 +424,7 @@ const UploadPage: React.FC = () => {
           <div className="admin-notice" style={{ borderColor: 'var(--warning)' }}>
             <h3 style={{ color: 'var(--warning)' }}>📡 Your device is offline</h3>
             <p>
-              Render keeps downloading your queued magnet links in the cloud. Any direct file uploads on this device are paused and will auto-resume as soon as internet returns.
+              Your cloud upload server keeps downloading queued magnet links. Direct file uploads from this device are paused and will auto-resume once internet returns.
             </p>
           </div>
         )}
@@ -461,7 +461,7 @@ const UploadPage: React.FC = () => {
             onClick={() => setActiveTab('torrent')}
             data-focusable="true"
           >
-            🧲 uTorrent / Magnet Link (Render)
+            🧲 uTorrent / Magnet Link
           </button>
           <button
             type="button"
@@ -469,21 +469,21 @@ const UploadPage: React.FC = () => {
             onClick={() => setActiveTab('file')}
             data-focusable="true"
           >
-            📁 Direct Video File (No Server)
+            📁 Direct Video File (This Device)
           </button>
         </div>
 
         {activeTab === 'torrent' ? (
           <>
-            {/* Render Server Config */}
+            {/* Cloud Upload Server Config */}
             <div className="admin-form">
               <div className="form-group">
-                <label htmlFor="bridge-url">Render Upload Bridge URL</label>
+                <label htmlFor="bridge-url">Cloud Upload Server URL</label>
                 <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                   <input
                     id="bridge-url"
                     type="url"
-                    placeholder="https://your-service.onrender.com"
+                    placeholder="https://jaisriramnandu-nandurulz-bridge.hf.space"
                     value={bridgeUrl}
                     onChange={(e) => {
                       setBridgeUrl(e.target.value);
@@ -497,7 +497,7 @@ const UploadPage: React.FC = () => {
                     onClick={() => void handleWakeAndConnect()}
                     disabled={serverStatus === 'waking' || !bridgeUrl.trim()}
                   >
-                    {serverStatus === 'waking' ? 'Waking Server...' : 'Wake / Test Server'}
+                    {serverStatus === 'waking' ? 'Connecting...' : 'Test & Connect'}
                   </button>
                 </div>
                 {serverStatusText && (
@@ -512,7 +512,7 @@ const UploadPage: React.FC = () => {
               </div>
 
               <div className="form-group" style={{ marginBottom: 0 }}>
-                <label htmlFor="bridge-secret">Upload PIN / Secret (optional, only if set on Render)</label>
+                <label htmlFor="bridge-secret">Upload PIN / Secret (optional, only if set on server)</label>
                 <input
                   id="bridge-secret"
                   type="password"
@@ -576,7 +576,7 @@ const UploadPage: React.FC = () => {
                   {submitting ? 'Starting Transfer...' : '⬇ Download & Save to Google Drive'}
                 </button>
                 <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                  Continues in the cloud on Render even if you switch tabs or close Chrome; pause/cancel anytime.
+                  Continues in the cloud even if you switch tabs or close the browser; pause or cancel anytime.
                 </span>
               </div>
             </form>
@@ -604,7 +604,7 @@ const UploadPage: React.FC = () => {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                   <h3>Active Transfers</h3>
                   <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
-                    Total saved on Render server: <strong>{formatBytes(totalServerDiskBytes)}</strong>
+                    Total saved on server: <strong>{formatBytes(totalServerDiskBytes)}</strong>
                   </span>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginTop: '12px' }}>
@@ -957,7 +957,7 @@ const UploadPage: React.FC = () => {
                         <span style={{ color: 'var(--error)' }}>Failed: {item.error || 'Unknown error'}</span>
                       )}
                       {item.totalBytes > 0 ? ` • ${formatBytes(item.totalBytes)}` : ''}
-                      {` • ${item.source === 'render' ? 'Render' : 'Direct'}`}
+                      {` • ${item.source === 'direct' ? 'Direct' : 'Cloud'}`}
                       {` • ${new Date(item.finishedAt).toLocaleString()}`}
                     </div>
                   </div>

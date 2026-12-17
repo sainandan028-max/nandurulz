@@ -530,11 +530,11 @@ async def monitor_torrent_job(job: Dict[str, Any]) -> None:
 
                 raw_name = Path(best["path"]).name
                 ext = Path(raw_name).suffix
-                desired_name = (
-                    f'{re.sub(r"[\\\\/:*?\"<>|]", "", job["customTitle"]).strip()}{ext}'
-                    if job["customTitle"]
-                    else raw_name
-                )
+                if job["customTitle"]:
+                    safe_title = re.sub(r'[\\/:*?"<>|]', "", job["customTitle"]).strip()
+                    desired_name = f"{safe_title}{ext}" if safe_title else raw_name
+                else:
+                    desired_name = raw_name
                 job["fileName"] = desired_name
                 job["localFilePath"] = best["path"]
                 job["targetFileIndex"] = str(best["index"])
