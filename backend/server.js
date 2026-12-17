@@ -26,6 +26,16 @@ const TEMP_ROOT = path.join(os.tmpdir(), 'nandurules-uploads');
 const VIDEO_EXT_RE = /\.(mp4|mkv|avi|mov|webm|m4v)$/i;
 const MAX_STORED_JOBS = 20;
 
+// Extra public trackers (HTTPS + UDP) to discover more seeders quickly on cloud containers
+const EXTRA_PUBLIC_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'https://tracker.tamersunion.org:443/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://tracker.bittor.pw:1337/announce',
+  'https://tracker.gbitt.info:443/announce',
+];
+
 // Clean stale temp directories on startup (e.g., after a Render restart)
 fs.rmSync(TEMP_ROOT, { recursive: true, force: true });
 fs.mkdirSync(TEMP_ROOT, { recursive: true });
@@ -63,7 +73,11 @@ async function getDirectorySizeBytes(dirPath) {
         total += await getDirectorySizeBytes(fullPath);
       } else if (entry.isFile()) {
         const stat = await fs.promises.stat(fullPath).catch(() => null);
-        if (stat) total += stat.size;
+        if (stat) {
+          // Use physical allocated blocks so sparse BitTorrent files don't over-report apparent size
+          const physical = typeof stat.blocks === 'number' && stat.blocks > 0 ? stat.blocks * 512 : stat.size;
+          total += Math.min(stat.size, physical);
+        }
       }
     }
     return total;
@@ -368,7 +382,7 @@ async function executeDriveUpload(job) {
 
 async function runTorrentJob(job, torrentSource) {
   const client = new WebTorrent({
-    maxConns: 120,
+    maxConns: 80,
     natUpnp: false,
     natPmp: false,
     lsd: false,
@@ -401,7 +415,11 @@ async function runTorrentJob(job, torrentSource) {
     syncKeepaliveTimer();
   });
 
-  const torrent = client.add(torrentSource, { path: job.tempDir });
+  const torrent = client.add(torrentSource, {
+    path: job.tempDir,
+    announce: EXTRA_PUBLIC_TRACKERS,
+    storeCacheSlots: 40,
+  });
   job.torrent = torrent;
 
   let stallZeroTicks = 0;
