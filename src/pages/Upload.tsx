@@ -16,6 +16,7 @@ import {
   pauseTorrentJob,
   resumeTorrentJob,
   cancelTorrentJob,
+  updateJobAccessToken,
   uploadLocalFileToDrive,
   formatBytes,
   formatSpeed,
@@ -151,6 +152,15 @@ const UploadPage: React.FC = () => {
       }
     };
   }, [hasLiveJobs, bridgeUrl, bridgeSecret, refreshQueueFromServer]);
+
+  // Keep running Render jobs synced whenever Google OAuth token silently refreshes
+  useEffect(() => {
+    if (!accessToken || !hasUploadAccess || !bridgeUrl) return;
+    const active = jobs.filter(isJobInProgress);
+    for (const job of active) {
+      void updateJobAccessToken(bridgeUrl, job.id, accessToken, bridgeSecret);
+    }
+  }, [accessToken, hasUploadAccess, bridgeUrl, bridgeSecret, jobs]);
 
   const handleTorrentFilePick = (file: File | null) => {
     if (!file) return;

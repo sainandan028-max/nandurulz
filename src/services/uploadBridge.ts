@@ -244,6 +244,20 @@ export async function cancelTorrentJob(
   return data.job as UploadJob;
 }
 
+export async function updateJobAccessToken(
+  baseUrl: string,
+  jobId: string,
+  accessToken: string,
+  secret?: string
+): Promise<void> {
+  const url = baseUrl.trim().replace(/\/+$/, '');
+  await fetch(`${url}/api/jobs/${encodeURIComponent(jobId)}/token`, {
+    method: 'POST',
+    headers: buildHeaders(secret),
+    body: JSON.stringify({ accessToken }),
+  }).catch(() => {});
+}
+
 /**
  * Direct browser-to-Google-Drive upload (no Render backend needed for local files).
  * Supports live speed calculation and cancellation via AbortSignal.
